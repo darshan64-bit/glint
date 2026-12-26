@@ -44,9 +44,10 @@ if [ -n "$older" ]; then
     sudo systemctl restart glint
     check "$before works" within 40 all_aircraft
     settings=$(md5sum < /etc/default/glint)
-    sudo apt-get install -yq "$package" | tail -2
+    # Right after a release, both have the same number. Without --reinstall, nothing would happen then.
+    sudo apt-get install -yq --reinstall "$package" | tail -2
     echo "$before became $(glint --version)"
-    check "it is another version" [ "$before" != "$(glint --version)" ]
+    check "the new program is there" cmp /usr/bin/glint <(dpkg-deb --fsys-tarfile "$package" | tar -xO ./usr/bin/glint)
     check "the settings are kept" [ "$settings" = "$(md5sum < /etc/default/glint)" ]
     check "it runs again without being asked" within 10 active glint
     sudo rm -f /run/readsb/aircraft.json
