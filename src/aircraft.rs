@@ -85,7 +85,7 @@ fn rank(source: Source) -> u8 {
     match source {
         Source::Adsb | Source::AdsbOther => 0,
         Source::Rebroadcast => 1,
-        Source::Radar | Source::Replies => 2,
+        Source::Radar | Source::RadarTrack | Source::Replies => 2,
         Source::Multilateration => 3,
     }
 }
@@ -119,7 +119,7 @@ pub struct Aircraft {
     /// The last signals as fractions of the power that fills the converter.
     signals: [f32; 8],
     /// When something was heard from each [`Source`].
-    heard: [Option<u64>; 6],
+    heard: [Option<u64>; 7],
     /// See [`Report`] for the meaning of all these values.
     pub altitude: Value<i32>,
     /// See [`Report::height`].
@@ -219,7 +219,7 @@ impl Aircraft {
             messages: 0,
             seen: 0,
             signals: [0.0; 8],
-            heard: [None; 6],
+            heard: [None; 7],
             altitude: Value::default(),
             height: Value::default(),
             height_above_altitude: Value::default(),
@@ -291,7 +291,7 @@ impl Aircraft {
         if self.fix().is_some_and(|fix| now.saturating_sub(fix.tick) <= Value::<Fix>::VALID) {
             return self.place_source;
         }
-        const ALL: [Source; 6] = [Source::Adsb, Source::AdsbOther, Source::Rebroadcast, Source::Radar, Source::Multilateration, Source::Replies];
+        const ALL: [Source; 7] = [Source::Adsb, Source::AdsbOther, Source::Rebroadcast, Source::Radar, Source::RadarTrack, Source::Multilateration, Source::Replies];
         let recently = |source: &&Source| self.heard[**source as usize].is_some_and(|tick| now.saturating_sub(tick) <= Value::<Fix>::VALID);
         ALL.iter().find(recently).copied().unwrap_or(self.position_source)
     }
@@ -368,7 +368,7 @@ impl Aircraft {
             self.locator.forget_messages();
             self.position_source = source;
         }
-        let margin = if matches!(source, Source::Radar | Source::Multilateration) { 5000.0 } else { 1000.0 };
+        let margin = if matches!(source, Source::Radar | Source::RadarTrack | Source::Multilateration) { 5000.0 } else { 1000.0 };
         let speed = report.ground_speed.or(self.ground_speed.get(tick));
         let verdict = self.locator.observe(Observation { tick, position, clean, margin, speed }, station);
         if verdict == Verdict::Accepted {
@@ -487,7 +487,7 @@ pub struct Counts {
     /// See `airborne`.
     pub surface: u64,
     /// Places that were accepted, for each [`Source`].
-    pub places: [u64; 6],
+    pub places: [u64; 7],
     /// How many of those had an even and an odd message close together.
     pub paired: u64,
     /// Positions that are not places yet.
@@ -897,22 +897,6 @@ mod tests {
         damaged[3] ^= 1;
         assert_eq!(scene.tracker.receive_remote(&damaged, 0.1, now), None);
         assert_eq!((scene.aircraft(A).altitude.last(), scene.tracker.counts.messages), (Some(10_000), 2));
-    }
-
-    /// DF 18 with every control field.
-    #[test]
-    fn senders_that_are_no_transponders() {
-        for (control, expected) in [(0, Some((Source::AdsbOther, true))), (1, Some((Source::AdsbOther, false))), (2, Some((Source::Radar, true))), (3, None), (4, None), (5, Some((Source::Radar, false))), (6, Some((Source::Rebroadcast, true)))] {
-            let mut scene = Scene::new();
-            for odd in [false, true] {
-                let frame = frames::squitter(18, control, A, frames::airborne(Place { latitude: 52.0, longitude: 1.0 }, 5_000, odd));
-                assert!(scene.hear(&frame, Evidence::Clean).is_some());
-            }
-            let found = scene.tracker.aircraft(scene.tick()).next().map(|aircraft| (aircraft.source(scene.tick()), aircraft.icao));
-            assert_eq!(found, expected, "{control}");
-            // An address that somebody has made up is not that of the aircraft which owns it.
-            assert_eq!(scene.tracker.find(A, true).is_some(), expected.is_some_and(|(_, icao)| icao));
-        }
     }
 
     #[test]

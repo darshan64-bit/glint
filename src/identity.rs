@@ -10,7 +10,8 @@
 //! What proves an address: a DF 11 or DF 17 that arrived without a single wrong bit and with all 24
 //! check bits right. What does not, however often it is heard: repaired frames, replies to a radar
 //! (17 check bits), frames that carry the address in the parity, and DF 18, which does not come from
-//! a transponder and may use an address of its own making.
+//! a transponder and may use an address of its own making. A DF 18 without an error proves only its own sender: after
+//! that, repaired frames of the same kind are believed, too.
 
 use crate::dsp::{Evidence, Frame, CLOCK_RATE};
 use std::collections::HashMap;
@@ -67,6 +68,12 @@ impl Addresses {
         }
     }
 
+    /// What a sender of DF 18 is known by: its address together with the first byte, so that it is not mistaken for the
+    /// address of an aircraft.
+    fn sender(frame: &Frame) -> u32 {
+        u32::from(frame.bytes()[0]) << 24 | frame.address()
+    }
+
     /// Decides whether to believe a frame, and remembers what it tells about its address.
     pub fn judge(&mut self, frame: &Frame) -> bool {
         let address = frame.address();
@@ -75,9 +82,12 @@ impl Addresses {
             Evidence::Clean => {
                 if matches!(frame.format(), 11 | 17) {
                     self.remember(address, frame.tick, standing, 1);
+                } else if frame.format() == 18 {
+                    self.prove(Self::sender(frame), frame.tick);
                 }
                 true
             }
+            Evidence::Repaired(_) if frame.format() == 18 => standing.max(self.standing(Self::sender(frame), frame.tick)) >= Standing::Heard,
             Evidence::Repaired(_) => {
                 if standing <= Standing::Provisional && matches!(frame.format(), 11 | 17) {
                     self.remember(address, frame.tick, standing, 0);
@@ -111,12 +121,17 @@ impl Addresses {
     /// Whether one of the other proven addresses passes this test. Only those that differ from `address` in a few
     /// bits come into question: more wrong bits at the end of a frame that is right otherwise do not happen.
     pub fn any_similar(&self, address: u32, tick: u64, mut test: impl FnMut(u32) -> bool) -> bool {
-        self.known.keys().any(|&other| other != address && (other ^ address).count_ones() <= 5 && self.standing(other, tick) >= Standing::Heard && test(other))
+        self.addresses().any(|other| other != address && (other ^ address).count_ones() <= 5 && self.standing(other, tick) >= Standing::Heard && test(other))
     }
 
     /// How many addresses have at least this standing at this tick.
     pub fn count(&self, least: Standing, tick: u64) -> usize {
-        self.known.keys().filter(|&&address| self.standing(address, tick) >= least).count()
+        self.addresses().filter(|&address| self.standing(address, tick) >= least).count()
+    }
+
+    /// All that are known, without the senders of DF 18.
+    fn addresses(&self) -> impl Iterator<Item = u32> + '_ {
+        self.known.keys().copied().filter(|key| key >> 24 == 0)
     }
 }
 
@@ -187,6 +202,27 @@ mod tests {
             assert!(addresses.judge(&frame(format, ADDRESS, 22 * SECOND, evidence)), "DF {format}");
             assert_eq!(addresses.judge(&frame(format, ADDRESS ^ 1, 22 * SECOND, evidence)), format == 18, "DF {format}");
         }
+    }
+
+    #[test]
+    fn senders_of_format_18_prove_only_themselves() {
+        let mut addresses = Addresses::new();
+        let repaired = |second: u64| frame(18, ADDRESS, second * SECOND, Evidence::Repaired(2));
+        assert!(!addresses.judge(&repaired(1)));
+        assert!(addresses.judge(&frame(18, ADDRESS, 2 * SECOND, Evidence::Clean)));
+        assert!(addresses.judge(&repaired(3)));
+        // This may be another one that has made up the same address. And none of them is an aircraft with a transponder.
+        let mut other = frame(18, ADDRESS, 3 * SECOND, Evidence::Clean).bytes().to_vec();
+        other[0] ^= 3;
+        crc::seal(&mut other, 0);
+        assert!(!addresses.judge(&Frame::invented(&other, 3 * SECOND, Evidence::Repaired(2))));
+        for (format, evidence) in [(17, Evidence::Repaired(1)), (4, Evidence::AddressOnly), (11, Evidence::CleanForRadar(5))] {
+            assert!(!addresses.judge(&frame(format, ADDRESS, 3 * SECOND, evidence)), "DF {format}");
+        }
+        assert_eq!((addresses.count(Standing::Heard, 3 * SECOND), addresses.any_similar(ADDRESS ^ 1, 3 * SECOND, |_| true)), (0, false));
+        // Repaired frames keep nothing alive. But an aircraft with a transponder may send both.
+        assert!(!addresses.judge(&repaired(3 + Addresses::MEMORY / SECOND)));
+        assert!(addresses.judge(&frame(17, ADDRESS, 200 * SECOND, Evidence::Clean)) && addresses.judge(&repaired(201)));
     }
 
     #[test]

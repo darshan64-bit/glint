@@ -50,13 +50,14 @@ pub(crate) fn kind(source: Source, icao: bool) -> &'static str {
         (Source::Rebroadcast, false) => "adsr_other",
         (Source::Radar, true) => "tisb_icao",
         (Source::Radar, false) => "tisb_other",
+        (Source::RadarTrack, _) => "tisb_trackfile",
         (Source::Multilateration, _) => "mlat",
         (Source::Replies, _) => "mode_s",
     }
 }
 
 /// All values of [`kind`], as they are counted.
-pub(crate) const KINDS: [&str; 9] = ["adsb_icao", "adsb_icao_nt", "adsr_icao", "tisb_icao", "mlat", "mode_s", "adsb_other", "adsr_other", "tisb_other"];
+pub(crate) const KINDS: [&str; 10] = ["adsb_icao", "adsb_icao_nt", "adsr_icao", "tisb_icao", "mlat", "mode_s", "adsb_other", "adsr_other", "tisb_other", "tisb_trackfile"];
 
 fn seconds(from: u64, to: u64) -> f64 {
     to.saturating_sub(from) as f64 / f64::from(CLOCK_RATE)
@@ -181,7 +182,7 @@ fn aircraft(out: &mut String, aircraft: &Aircraft, station: Option<Place>, now: 
         "alert" a.alert.get(now).map(u8::from), "{}";
         "spi" a.ident.get(now).map(u8::from), "{}";
     }
-    for (name, wanted) in [("mlat", [Source::Multilateration; 2]), ("tisb", [Source::Radar, Source::Rebroadcast])] {
+    for (name, wanted) in [("mlat", &[Source::Multilateration][..]), ("tisb", &[Source::Radar, Source::RadarTrack, Source::Rebroadcast][..])] {
         let _ = write!(out, "\"{name}\":[");
         let is = |source: Option<Source>| source.is_some_and(|source| wanted.contains(&source));
         for (field, source) in [

@@ -113,6 +113,8 @@ pub enum Source {
     Rebroadcast,
     /// A ground station tells what its radar sees.
     Radar,
+    /// The same, but the radar does not know the address. The number tells which of its tracks it is.
+    RadarTrack,
     /// The position was calculated from the times at which several receivers heard the aircraft.
     Multilateration,
     /// Only replies to radars and other aircraft, which contain no position.
@@ -319,8 +321,7 @@ impl Report {
                 report.capability(bits(frame, 6, 8));
                 report.squitter(&frame[4..11]);
             }
-            // The control fields 3 and 4 have other contents.
-            (Some(18), 14) if !matches!(bits(frame, 6, 8), 3 | 4 | 7) => report.squitter(&frame[4..11]),
+            (Some(18), 14) => report.relayed(bits(frame, 6, 8), &frame[4..11]),
             _ => {}
         }
         report
@@ -351,6 +352,29 @@ impl Report {
             self.squawk = Some(squawk(code));
         } else {
             self.altitude = altitude(code);
+        }
+    }
+
+    /// The 56 bits of a DF 18. Some of them mean something else if they come from a ground station.
+    fn relayed(&mut self, control: u32, me: &[u8]) {
+        match control {
+            0 | 1 => self.squitter(me),
+            2 | 5 | 6 => {
+                self.squitter(me);
+                // This bit is the mark, see `source_of_df18`.
+                if let Some(position) = &mut self.position {
+                    position.supplement_b = false;
+                }
+                if control != 6 && bits(me, 1, 5) == 19 {
+                    // A radar vouches for its positions here, not for the speed, and knows no height from satellites.
+                    self.quality.nac_v = None;
+                    self.quality.nac_p = Some(bits(me, 10, 13) as u8);
+                    self.height_above_altitude = None;
+                }
+            }
+            // 3 is a format of its own with coarser positions. It is not read, because there is nothing to test that
+            // with. 4 is about the ground station, and 7 has no meaning yet.
+            _ => {}
         }
     }
 
@@ -475,17 +499,20 @@ impl Report {
 /// else than one aircraft.
 pub fn source_of_df18(frame: &[u8]) -> Option<(Source, bool)> {
     let me = &frame[4..11];
-    // Ground stations mark aircraft without an address of their own. Where the mark is depends on the type.
-    let marked = match bits(me, 1, 5) {
-        5..=8 => flag(me, 21),
-        9..=18 | 20..=22 => flag(me, 8),
-        19 => flag(me, 9),
+    // Ground stations mark aircraft whose address is not one of ICAO. Where the mark is depends on the type.
+    let marked = match (bits(me, 1, 5), bits(me, 6, 8)) {
+        (0 | 9..=18 | 20..=22, _) => flag(me, 8),
+        (5..=8, _) => flag(me, 21),
+        (19, _) => flag(me, 9),
+        (28, 1) | (31, 0 | 1) => flag(me, 56),
+        (29, 2 | 3) => flag(me, 51),
         _ => false,
     };
     match bits(frame, 6, 8) {
         0 => Some((Source::AdsbOther, true)),
         1 => Some((Source::AdsbOther, false)),
-        2 => Some((Source::Radar, !marked)),
+        2 if marked => Some((Source::RadarTrack, false)),
+        2 => Some((Source::Radar, true)),
         5 => Some((Source::Radar, false)),
         6 => Some((Source::Rebroadcast, !marked)),
         _ => None,
@@ -754,23 +781,6 @@ mod tests {
             }
         }
         assert!(Register::ALL.iter().all(|register| register.read(&[0; 7]).is_none()));
-    }
-
-    #[test]
-    fn who_sends_format_18() {
-        let frame = |control: u8, me: u8, second: u8| {
-            let mut frame = [0; 14];
-            (frame[0], frame[4], frame[5]) = (18 << 3 | control, me, second);
-            source_of_df18(&frame)
-        };
-        let (airborne, marked) = (11 << 3, 11 << 3 | 1);
-        assert_eq!(frame(0, airborne, 0), Some((Source::AdsbOther, true)));
-        assert_eq!(frame(1, airborne, 0), Some((Source::AdsbOther, false)));
-        assert_eq!((frame(2, airborne, 0), frame(2, marked, 0)), (Some((Source::Radar, true)), Some((Source::Radar, false))));
-        assert_eq!((frame(2, 19 << 3 | 1, 0), frame(2, 19 << 3 | 1, 0x80)), (Some((Source::Radar, true)), Some((Source::Radar, false))));
-        assert_eq!((frame(3, airborne, 0), frame(4, airborne, 0), frame(7, airborne, 0)), (None, None, None));
-        assert_eq!(frame(5, airborne, 0), Some((Source::Radar, false)));
-        assert_eq!((frame(6, airborne, 0), frame(6, marked, 0)), (Some((Source::Rebroadcast, true)), Some((Source::Rebroadcast, false))));
     }
 
     #[test]

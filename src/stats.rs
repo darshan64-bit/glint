@@ -137,7 +137,7 @@ impl Span {
         put!(out, "messages_valid", "{messages}");
         put!(out, "position_count_total", "{}", tracked.places.iter().sum::<u64>());
         out.push_str("\"position_count_by_type\":{");
-        for source in [Source::Adsb, Source::AdsbOther, Source::Rebroadcast, Source::Radar, Source::Multilateration] {
+        for source in [Source::Adsb, Source::AdsbOther, Source::Rebroadcast, Source::Radar, Source::RadarTrack, Source::Multilateration] {
             let _ = write!(out, "\"{}\":{},", kind(source, true), tracked.places[source as usize]);
         }
         close(out, '}');
