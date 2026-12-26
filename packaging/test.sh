@@ -1,0 +1,71 @@
+#!/bin/bash
+# SPDX-FileCopyrightText: 2026 darshan64-bit
+# SPDX-License-Identifier: MIT
+
+# Installs the package on a computer that is thrown away afterwards, and checks that everything works. A program that
+# creates artificial aircraft takes the place of the stick.   packaging/test.sh PACKAGE TRAFFIC
+# GitHub does this. Do not run it on a computer that you use.
+set -euo pipefail
+package=$(realpath "$1")
+traffic=$(realpath "$2")
+files=$(realpath "$(dirname "$0")/../.github/compatibility.py")
+
+check() { # DESCRIPTION COMMAND...
+    if "${@:2}"; then echo "PASS $1"; else echo "FAIL $1"; systemctl status glint --no-pager -l || true; exit 1; fi
+}
+active() { [ "$(systemctl is-active "$1")" = active ]; }
+stopped() { ! active "$1"; }
+within() { # SECONDS COMMAND...
+    for _ in $(seq "$1"); do if "${@:2}"; then return 0; fi; sleep 1; done; return 1
+}
+all_aircraft() { python3 "$files" files /run/readsb >/dev/null 2>&1; }
+
+sudo install -m 755 "$traffic" /usr/local/bin/traffic
+printf '#!/bin/sh\necho "Tuner gain set to 40.20 dB." >&2\nexec traffic steady=1 seconds=3600\n' | sudo tee /usr/local/bin/rtl_sdr >/dev/null
+sudo chmod 755 /usr/local/bin/rtl_sdr
+
+echo "== a new station"
+sudo apt-get install -yq "$package" | tail -4
+check "it starts by itself" within 10 active glint
+sudo sed -i 's/^DECODER_OPTIONS=.*/DECODER_OPTIONS="--lat 51.5 --lon -0.12"/; s/--gain auto/--gain 40/' /etc/default/glint
+sudo systemctl restart glint
+check "all aircraft are in the files" within 40 all_aircraft
+python3 "$files" files /run/readsb
+sleep 35
+check "it is alive after more than 30 seconds" active glint
+check "without a restart" [ "$(systemctl show -p NRestarts --value glint)" = 0 ]
+check "it does not run as root" [ "$(ps -o user= -p "$(systemctl show -p MainPID --value glint)")" != root ]
+systemd-analyze security glint --no-pager | tail -1
+ps -o rss=,comm= -p "$(systemctl show -p MainPID --value glint)"
+
+echo "== the same package once more, as an update"
+sudo apt-get install -yq --reinstall "$package" | tail -2
+check "it still runs" within 10 active glint
+check "the settings are kept" grep -q 51.5 /etc/default/glint
+
+echo "== remove everything"
+sudo apt-get purge -yq glint | tail -2
+check "the settings are gone" [ ! -e /etc/default/glint ]
+check "the service is gone" [ -z "$(systemctl list-unit-files --no-legend 'glint*')" ]
+check "the files are gone" [ ! -e /run/readsb ]
+
+echo "== a station that has readsb"
+printf 'RECEIVER_OPTIONS="--device 0 --device-type rtlsdr --gain 40 --ppm 0"\nDECODER_OPTIONS="--lat 51.5 --lon -0.12 --max-range 450 --write-json-every 1"\nNET_OPTIONS="--net --net-ri-port 30001 --net-bo-port 30005"\nJSON_OPTIONS="--json-location-accuracy 2 --range-outline-hours 24"\nOTHER=1\n' | sudo tee /etc/default/readsb >/dev/null
+printf '[Service]\nExecStart=/bin/sleep infinity\nRuntimeDirectory=readsb\n' | sudo tee /etc/systemd/system/readsb.service >/dev/null
+sudo systemctl daemon-reload
+sudo systemctl start readsb
+sudo apt-get install -yq "$package" | tail -5
+check "readsb goes on" active readsb
+check "Glint waits" stopped glint
+sudo cat /etc/default/glint
+check "it has the settings" grep -q -- '--lat 51.5' /etc/default/glint
+sudo systemctl enable --now glint
+check "Glint takes over" within 10 active glint
+check "readsb is stopped" stopped readsb
+check "all aircraft are in the files" within 40 all_aircraft
+sudo systemctl disable --now glint
+sudo systemctl start readsb
+check "and back" active readsb
+check "Glint is stopped" stopped glint
+sudo apt-get purge -yq glint | tail -1
+echo "everything works"

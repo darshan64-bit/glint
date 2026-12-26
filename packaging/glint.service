@@ -1,0 +1,49 @@
+[Unit]
+Description=Glint, a decoder for ADS-B and Mode S
+Documentation=https://github.com/darshan64-bit/glint
+Wants=network.target
+# Only one program can use the stick. Starting Glint stops the others, and starting one of them stops Glint.
+Conflicts=readsb.service dump1090-fa.service
+After=network.target readsb.service dump1090-fa.service
+
+[Service]
+Type=notify
+EnvironmentFile=/etc/default/glint
+ExecStart=/usr/bin/glint --quiet --write-json /run/readsb $RECEIVER_OPTIONS $DECODER_OPTIONS $NET_OPTIONS $JSON_OPTIONS
+# Maps and other programs look for the files here.
+RuntimeDirectory=readsb
+RuntimeDirectoryMode=0755
+Restart=always
+RestartSec=10
+# Glint reports every few seconds that it is alive.
+WatchdogSec=30
+TimeoutStopSec=10
+# Samples get lost if the computer does something else first.
+Nice=-5
+
+# A user that exists only while Glint runs, and that may use the stick and the network, but nothing else.
+DynamicUser=yes
+SupplementaryGroups=plugdev
+DevicePolicy=closed
+DeviceAllow=char-usb_device rw
+CapabilityBoundingSet=
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

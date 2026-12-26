@@ -1,0 +1,31 @@
+#!/bin/sh
+set -e
+[ "$1" = configure ] || exit 0
+
+settings=/etc/default/glint
+if [ ! -e "$settings" ]; then
+    if grep -q '^RECEIVER_OPTIONS=' /etc/default/readsb 2>/dev/null; then
+        # Glint understands the options of readsb, and leaves out what it has no use for.
+        {
+            sed -n '1,/^$/p' /usr/share/glint/settings
+            echo "# Taken over from readsb when Glint was installed:"
+            grep -E '^(RECEIVER|DECODER|NET|JSON)_OPTIONS=' /etc/default/readsb
+        } > "$settings"
+        echo "Glint has taken over the settings of readsb. They are in $settings."
+    else
+        cp /usr/share/glint/settings "$settings"
+        echo "Please enter the place of your antenna in $settings."
+    fi
+fi
+
+# Not in a container, or while an image for a card is made.
+[ -d /run/systemd/system ] || exit 0
+systemctl daemon-reload
+if [ -n "$2" ]; then
+    systemctl try-restart glint.service || true
+elif systemctl cat readsb.service >/dev/null 2>&1 || systemctl cat dump1090-fa.service >/dev/null 2>&1; then
+    echo "There is another decoder on this computer. Only one can use the stick."
+    echo "This changes to Glint:  sudo systemctl enable --now glint"
+else
+    systemctl enable --now glint.service || echo "Glint did not start. This tells why:  systemctl status glint"
+fi

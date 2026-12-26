@@ -1,0 +1,58 @@
+# Installs programs that people use together with a decoder, the way their own instructions say, lets them work with
+# Glint, and looks at what arrives. Started by hand, because it depends on what other projects publish.
+name: Compatibility
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  compatibility:
+    name: tar1090, graphs1090, ultrafeeder, My Sky
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build Glint and its artificial aircraft
+        run: cargo build --release --locked --bin glint --example traffic
+      - name: Start Glint
+        run: |
+          sudo mkdir -p /run/readsb
+          sudo sh -c 'target/release/examples/traffic seconds=1500 | target/release/glint --iq-file - --throttle --lat 51.5 --lon -0.12 --net --write-json /run/readsb --quiet > /tmp/glint.log 2>&1 &'
+          sleep 12
+          python3 .github/compatibility.py files /run/readsb
+      - name: ultrafeeder takes messages from port 30005
+        run: |
+          docker run -d --name ultrafeeder --add-host host.docker.internal:host-gateway -p 8080:80 \
+            -e READSB_NET_ENABLE=true -e READSB_NET_CONNECTOR=host.docker.internal,30005,beast_in -e READSB_LAT=51.5 -e READSB_LON=-0.12 \
+            ghcr.io/sdr-enthusiasts/docker-adsb-ultrafeeder:latest
+      - name: Install tar1090 and graphs1090
+        run: |
+          set -o pipefail
+          sudo apt-get update -q > /dev/null && sudo apt-get install -yq lighttpd > /dev/null
+          curl -fsSL --retry 8 --retry-all-errors https://raw.githubusercontent.com/wiedehopf/tar1090/master/install.sh | sudo bash -s -- /run/readsb tar1090 2>&1 | tail -15
+          curl -fsSL --retry 8 --retry-all-errors https://raw.githubusercontent.com/wiedehopf/graphs1090/master/install.sh | sudo bash 2>&1 | tail -15
+      - name: Look at the maps with a browser
+        run: |
+          pip install --quiet --break-system-packages selenium
+          mkdir -p pictures
+          python3 .github/compatibility.py map http://localhost/tar1090/ pictures/tar1090.png
+          python3 .github/compatibility.py map http://localhost:8080/ pictures/ultrafeeder.png
+      - name: Look at My Sky
+        run: |
+          curl -fsSL --retry 8 --retry-all-errors -o my-sky.deb https://github.com/darshan64-bit/my-sky/releases/latest/download/my-sky.deb
+          sudo apt-get install -yq --no-install-recommends ./my-sky.deb > /dev/null
+          echo '{"agreed": true, "name": "London Sky", "latitude": 51.5, "longitude": -0.12, "time_zone": "Europe/London", "port": 5000}' | sudo tee /var/lib/my-sky/settings.json
+          sudo chown my-sky: /var/lib/my-sky/settings.json
+          sudo systemctl enable --now my-sky-web my-sky-collector
+          sleep 30
+          python3 .github/compatibility.py mysky http://localhost:5000/ pictures/my-sky.png || { sudo journalctl -u my-sky-web -u my-sky-collector --no-pager | tail -30; exit 1; }
+      - name: Look at the numbers of graphs1090
+        run: sleep 130; sudo python3 .github/compatibility.py graphs /run/collectd
+      - name: Messages of Glint
+        if: always()
+        run: cat /tmp/glint.log; sudo journalctl -u collectd -u graphs1090 -u tar1090 --no-pager -o cat | tail -40; docker logs ultrafeeder 2>&1 | tail -20
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: pictures, path: pictures, retention-days: 5 }

@@ -1,0 +1,83 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: 64-bit ARM, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, architecture: arm64 }
+          - { name: 32-bit ARM, runner: ubuntu-24.04, target: armv7-unknown-linux-musleabihf, architecture: armhf }
+          - { name: PC, runner: ubuntu-24.04, target: x86_64-unknown-linux-musl, architecture: amd64 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Prepare the compiler
+        run: rustc --version && rustup target add ${{ matrix.target }}
+      - name: Prepare an emulator
+        if: matrix.architecture == 'armhf'
+        run: sudo apt-get update -q > /dev/null && sudo apt-get install -yq qemu-user-static > /dev/null
+      - name: Run all tests
+        run: cargo test --locked --target ${{ matrix.target }}
+      - name: Build
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} --bin glint --example versus --example traffic
+          packaging/build.sh target/${{ matrix.target }}/release/glint ${{ matrix.architecture }}
+          cp target/${{ matrix.target }}/release/glint target/${{ matrix.target }}/release/examples/{versus,traffic} dist/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.architecture }}
+          path: dist/*
+          retention-days: 5
+      - name: Look for mistakes
+        run: cargo clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
+
+  # A whole computer with systemd: install, update, remove, change from readsb and back.
+  package:
+    name: Package (${{ matrix.architecture }})
+    needs: test
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04-arm, architecture: arm64 }
+          - { runner: ubuntu-24.04, architecture: amd64 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: "${{ matrix.architecture }}", path: dist }
+      - run: sudo apt-get update -q > /dev/null && packaging/test.sh dist/glint-${{ matrix.architecture }}.deb dist/traffic
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { path: dist, pattern: "a*", merge-multiple: true }
+      - name: Publish the packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+          cd dist
+          sha256sum glint-*.deb | tee SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Glint ${GITHUB_REF_NAME#v}" --notes-file ../docs/CHANGES.md glint-*.deb SHA256SUMS

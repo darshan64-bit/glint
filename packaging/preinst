@@ -1,0 +1,7 @@
+#!/bin/sh
+set -e
+# The 32-bit package is for the Raspberry Pi 2 and newer. The first ones lack the instructions that make Glint quick.
+if [ "$DPKG_MAINTSCRIPT_ARCH" = armhf ] && ! grep -qiE '\b(neon|asimd)\b' /proc/cpuinfo; then
+    echo "Glint needs a Raspberry Pi 2 or newer, or a Zero 2 W. This computer is older." >&2
+    exit 1
+fi

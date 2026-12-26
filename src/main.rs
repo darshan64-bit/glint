@@ -1,0 +1,473 @@
+// SPDX-FileCopyrightText: 2026 darshan64-bit
+// SPDX-License-Identifier: MIT
+
+//! The `glint` program: takes samples from a radio or a recording and tells everybody what is in them.
+//!
+//! One thread does nearly everything, block after block: read the messages, follow the aircraft, serve the network,
+//! write the files. Only the radio has a thread of its own, so that no samples get lost meanwhile.
+
+use glint::aircraft::Tracker;
+use glint::config::{Config, Input, HELP};
+use glint::dsp::{Counts, Demodulator, Evidence, Frame, CLOCK_RATE, SAMPLE_RATE};
+use glint::identity::Standing;
+use glint::json;
+use glint::net::Network;
+use glint::receiver::{computing_time, Heard, Radio};
+use glint::stats::{Computing, Statistics};
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{self, BufWriter, ErrorKind, Read, StdoutLock, Write};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixDatagram};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const SECOND: u64 = CLOCK_RATE as u64;
+
+/// Which time of day belongs to which tick.
+#[derive(Debug, PartialEq)]
+struct Clock {
+    /// The time of tick 0, in seconds since 1970.
+    zero: f64,
+}
+
+impl Clock {
+    fn now() -> f64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
+    }
+
+    fn time(&self, tick: u64) -> f64 {
+        self.zero + tick as f64 / f64::from(CLOCK_RATE)
+    }
+
+    /// Learns that this tick has just come in.
+    fn compare(&mut self, tick: u64, now: f64) {
+        let late = now - self.time(tick);
+        // Samples are never early, but often a little late. So believe the quickest ones, and follow slowly if the
+        // clocks run apart. A great difference means that somebody has set the clock of the computer.
+        self.zero += if late > 1.0 { late } else { late.min(0.0005) };
+    }
+}
+
+/// Writes messages as text to standard output.
+struct Printer {
+    out: BufWriter<StdoutLock<'static>>,
+    time: bool,
+    line: String,
+    failure: Option<io::Error>,
+}
+
+impl Printer {
+    fn print(&mut self, frame: &Frame) {
+        self.line.clear();
+        // Writing to a String cannot fail.
+        let _ = if self.time { write!(self.line, "@{:012X}", frame.timestamp() & 0xFFFF_FFFF_FFFF) } else { write!(self.line, "*") };
+        for byte in frame.bytes() {
+            let _ = write!(self.line, "{byte:02X}");
+        }
+        self.line.push_str(";\n");
+        if let Err(error) = self.out.write_all(self.line.as_bytes()) {
+            self.failure = Some(error);
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.failure.take().map_or_else(|| self.out.flush(), Err)
+    }
+}
+
+/// The folder for the files that maps read.
+struct Files {
+    directory: PathBuf,
+    interval: u64,
+    text: String,
+    /// Problems are only reported once.
+    failing: bool,
+}
+
+impl Files {
+    fn write(&mut self, name: &str, contents: &str) {
+        match json::replace(&self.directory, name, contents) {
+            Ok(()) => self.failing = false,
+            Err(error) if !self.failing => {
+                eprintln!("cannot write {name} to {}: {error}", self.directory.display());
+                self.failing = true;
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Tells systemd, if it has started Glint, that everything is fine.
+struct Supervisor(Option<(UnixDatagram, SocketAddr)>);
+
+impl Supervisor {
+    fn find() -> Self {
+        let connect = |name: String| {
+            let address = match name.strip_prefix('@') {
+                Some(name) => SocketAddr::from_abstract_name(name),
+                None => SocketAddr::from_pathname(&name),
+            };
+            Some((UnixDatagram::unbound().ok()?, address.ok()?))
+        };
+        Self(std::env::var("NOTIFY_SOCKET").ok().and_then(connect))
+    }
+
+    fn tell(&self, text: &str) {
+        if let Some((socket, address)) = &self.0 {
+            // If nobody listens, there is nothing to do about it.
+            let _ = socket.send_to_addr(text.as_bytes(), address);
+        }
+    }
+}
+
+/// When something is to be done again, in ticks.
+struct Every {
+    next: u64,
+}
+
+impl Every {
+    /// Whether it is time. If so, the next time is so much later.
+    fn is_due(&mut self, now: u64, interval: u64) -> bool {
+        let due = now >= self.next;
+        if due {
+            self.next = now - (now - self.next) % interval + interval;
+        }
+        due
+    }
+}
+
+/// Everything that happens with a message after it was read.
+struct Station {
+    clock: Clock,
+    tracker: Tracker,
+    network: Network,
+    statistics: Statistics,
+    heard: Heard,
+    printer: Option<Printer>,
+    files: Option<Files>,
+    supervisor: Supervisor,
+    /// Repaired frames that were not believed because no other frame proves their address.
+    held_back: u64,
+    /// The work of the demodulator and the computing time up to the beginning of this minute.
+    before: (Counts, Computing),
+    refresh: Every,
+    update: Every,
+    report: Every,
+    minute: Every,
+}
+
+impl Station {
+    fn new(config: &Config) -> Result<Self, String> {
+        let mut network = Network::new(config.reduce_interval);
+        for (port, protocol) in &config.ports {
+            network.listen(config.address, *port, *protocol).map_err(|error| format!("cannot open port {port}: {error}"))?;
+        }
+        config.targets.iter().for_each(|target| network.connect(target.clone()));
+        let files = match &config.directory {
+            None => None,
+            Some(directory) => {
+                let place = json::receiver(config.shown_place(), config.interval);
+                std::fs::create_dir_all(directory)
+                    .and_then(|()| json::replace(directory, "receiver.json", &place))
+                    .map_err(|error| format!("cannot write to {}: {error}", directory.display()))?;
+                Some(Files { directory: directory.clone(), interval: (config.interval * f64::from(CLOCK_RATE)) as u64, text: String::new(), failing: false })
+            }
+        };
+        let now = Clock::now();
+        Ok(Self {
+            clock: Clock { zero: now },
+            tracker: Tracker::new(config.station),
+            network,
+            statistics: Statistics::new(now),
+            heard: Heard::default(),
+            printer: config.raw.then(|| Printer { out: BufWriter::new(io::stdout().lock()), time: config.time, line: String::with_capacity(64), failure: None }),
+            files,
+            supervisor: Supervisor::find(),
+            held_back: 0,
+            before: Default::default(),
+            refresh: Every { next: SECOND },
+            update: Every { next: SECOND },
+            report: Every { next: 10 * SECOND },
+            minute: Every { next: 60 * SECOND },
+        })
+    }
+
+    /// Decides whether to believe a frame, and passes it on.
+    fn take(&mut self, frame: &Frame) -> bool {
+        let Some(message) = self.tracker.receive(frame) else {
+            self.held_back += u64::from(matches!(frame.evidence, Evidence::Repaired(_)));
+            return false;
+        };
+        self.statistics.current.signal(frame.signal);
+        self.heard.signal(frame.signal);
+        let received = UNIX_EPOCH + Duration::from_secs_f64(self.clock.time(frame.timestamp()).max(0.0));
+        self.network.send(frame, &message, received);
+        if let Some(printer) = &mut self.printer {
+            printer.print(frame);
+        }
+        true
+    }
+
+    /// Does what is due after a block of samples. `counts` is the work of the demodulator, `tick` the end of the block.
+    fn work(&mut self, counts: Counts, tick: u64, mut radio: Option<&mut Radio>) -> io::Result<()> {
+        self.network.serve(Instant::now());
+        for incoming in std::mem::take(&mut self.network.inbox) {
+            if incoming.multilateration {
+                self.tracker.receive_multilateration(incoming.frame(), tick);
+                self.network.traffic.accepted += 1;
+            } else if let Some(message) = self.tracker.receive_remote(incoming.frame(), incoming.signal, tick) {
+                self.network.traffic.accepted += 1;
+                // Nobody knows when it has arrived there, compared with the clock here.
+                self.network.send_bytes(incoming.frame(), 0, incoming.signal, &message, SystemTime::now());
+            } else {
+                self.network.traffic.refused += 1;
+            }
+        }
+        if let Some(printer) = &mut self.printer {
+            printer.flush()?;
+        }
+        if self.refresh.is_due(tick, SECOND) {
+            self.supervisor.tell("WATCHDOG=1");
+            self.tracker.refresh(tick, year(self.clock.time(tick)));
+            self.network.tidy(tick);
+        }
+        if self.files.as_ref().is_some_and(|files| self.update.is_due(tick, files.interval)) {
+            self.write_aircraft(tick);
+        }
+        if self.minute.is_due(tick, 60 * SECOND) {
+            self.collect(counts, radio.as_deref());
+            self.statistics.next_minute(self.clock.time(tick));
+            self.before = (counts, computing(radio.as_deref()));
+        }
+        if self.report.is_due(tick, 10 * SECOND) {
+            if let Some(radio) = &mut radio {
+                radio.adjust(&std::mem::take(&mut self.heard))?;
+            }
+            self.collect(counts, radio.as_deref());
+            self.write_statistics(tick, radio.as_deref());
+        }
+        Ok(())
+    }
+
+    /// Brings the statistics of the current minute up to date.
+    fn collect(&mut self, counts: Counts, radio: Option<&Radio>) {
+        let current = &mut self.statistics.current;
+        current.demodulated = counts.since(&self.before.0);
+        current.tracked.add(&std::mem::take(&mut self.tracker.counts));
+        let traffic = std::mem::take(&mut self.network.traffic);
+        current.traffic.bytes_in += traffic.bytes_in;
+        current.traffic.bytes_out += traffic.bytes_out;
+        current.traffic.accepted += traffic.accepted;
+        current.traffic.refused += traffic.refused;
+        let computing = computing(radio);
+        current.computing = Computing { decoding: computing.decoding - self.before.1.decoding, reading: computing.reading - self.before.1.reading };
+    }
+
+    fn write_aircraft(&mut self, tick: u64) {
+        let Some(files) = &mut self.files else { return };
+        let messages = self.statistics.messages() + self.tracker.counts.messages;
+        let mut text = std::mem::take(&mut files.text);
+        json::all_aircraft(&mut text, &self.tracker, tick, self.clock.time(tick), messages);
+        files.write("aircraft.json", &text);
+        files.text = text;
+    }
+
+    fn write_statistics(&mut self, tick: u64, radio: Option<&Radio>) {
+        let Some(files) = &mut self.files else { return };
+        let now = self.clock.time(tick);
+        files.write("stats.json", &self.statistics.json(&self.tracker, tick, now, radio.and_then(Radio::gain), radio.and_then(Radio::off)));
+        files.write("status.json", &self.statistics.status(&self.tracker, tick, now));
+    }
+
+    /// Writes everything a last time at the end of a recording, and what is still on its way to other programs.
+    fn finish(&mut self, counts: Counts, tick: u64) -> io::Result<()> {
+        self.work(counts, tick, None)?;
+        self.tracker.refresh(tick, year(self.clock.time(tick)));
+        self.collect(counts, None);
+        self.write_aircraft(tick);
+        self.write_statistics(tick, None);
+        self.network.serve(Instant::now());
+        Ok(())
+    }
+
+    /// Statistics for people.
+    fn tell(&self, tick: u64) {
+        let total = self.statistics.total();
+        let counts = &total.demodulated;
+        let seconds = counts.samples as f64 / f64::from(SAMPLE_RATE);
+        eprintln!("{seconds:.1} s of signal, {} samples", counts.samples);
+        eprintln!("{} places looked like a preamble, {} were read to the end", counts.candidates, counts.read);
+        eprintln!("{} frames without an error", counts.clean);
+        eprintln!("{} frames with the address in the parity, from known aircraft", counts.address_only);
+        eprintln!("{} frames with 1 repaired bit, {} with 2", counts.repaired[0], counts.repaired[1]);
+        eprintln!("{} repaired frames held back, because no clean frame proves their address", self.held_back);
+        eprintln!("{} frames held back, because they are rather from an aircraft with a similar address", total.tracked.mistaken);
+        let addresses = self.tracker.addresses();
+        let [verified, heard] = [Standing::Verified, Standing::Heard].map(|least| addresses.count(least, tick));
+        eprintln!("{verified} addresses verified at the end, {} heard once", heard - verified);
+        eprintln!("{} positions of aircraft, {} not believed", total.tracked.places.iter().sum::<u64>(), total.tracked.too_far + total.tracked.too_fast);
+        if let Some(peak) = peak_memory() {
+            let computing = (total.computing.decoding + total.computing.reading) / 1000.0;
+            eprintln!("{:.1} MB of memory at most, {computing:.2} s of computing time ({:.1} % of one core in real time)", peak as f64 / 1024.0, 100.0 * computing / seconds.max(1e-9));
+        }
+    }
+}
+
+/// The year with its fraction, near enough for the magnetic field.
+fn year(time: f64) -> f64 {
+    1970.0 + time / 31_556_952.0
+}
+
+/// Computing time since the start.
+fn computing(radio: Option<&Radio>) -> Computing {
+    Computing { decoding: computing_time("self").unwrap_or(0) as f64 / 1e6, reading: radio.map_or(0.0, Radio::computing) }
+}
+
+/// The most memory that this process has used in kB, from Linux.
+fn peak_memory() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find_map(|line| line.strip_prefix("VmHWM:"))?.trim().trim_end_matches(" kB").parse().ok()
+}
+
+/// Replays a recording.
+fn replay(mut input: impl Read, config: &Config, throttled: bool, station: &mut Station) -> io::Result<()> {
+    let mut demodulator = Demodulator::new(config.demodulator.clone());
+    let mut buffer = vec![0; 1 << 16];
+    let start = Instant::now();
+    loop {
+        match input.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => demodulator.push(&buffer[..count], &mut |frame| station.take(frame)),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+        let tick = demodulator.clock();
+        if throttled {
+            thread::sleep(Duration::from_secs_f64(tick as f64 / f64::from(CLOCK_RATE)).saturating_sub(start.elapsed()));
+        }
+        station.statistics.current.noise(demodulator.take_power());
+        station.work(demodulator.counts(), tick, None)?;
+    }
+    let tick = demodulator.clock();
+    let counts = demodulator.finish(&mut |frame| station.take(frame));
+    station.finish(counts, tick)?;
+    if config.stats {
+        station.tell(tick);
+    }
+    Ok(())
+}
+
+/// Receives until something breaks.
+fn receive(mut radio: Radio, config: &Config, station: &mut Station) -> io::Result<()> {
+    let mut demodulator = Demodulator::new(config.demodulator.clone());
+    let mut first = true;
+    loop {
+        let Some(block) = radio.next(Radio::PATIENCE)? else {
+            return Err(io::Error::new(ErrorKind::TimedOut, "the radio does not send any samples"));
+        };
+        if block.lost + block.dropped > 0 {
+            demodulator.skip(block.lost + block.dropped, &mut |frame| station.take(frame));
+            station.statistics.current.lost += block.lost;
+            station.statistics.current.dropped += block.dropped;
+        }
+        demodulator.push(&block.samples, &mut |frame| station.take(frame));
+        radio.done(block);
+        station.clock.compare(demodulator.clock(), Clock::now());
+        station.statistics.current.noise(demodulator.take_power());
+        station.heard.noise(demodulator.noise());
+        station.work(demodulator.counts(), demodulator.clock(), Some(&mut radio))?;
+        if std::mem::take(&mut first) {
+            station.supervisor.tell("READY=1");
+        }
+    }
+}
+
+/// Works without a radio, with what other receivers send over the network.
+fn relay(station: &mut Station) -> io::Result<()> {
+    station.supervisor.tell("READY=1");
+    let start = Instant::now();
+    loop {
+        thread::sleep(Duration::from_millis(50));
+        let tick = (start.elapsed().as_secs_f64() * f64::from(CLOCK_RATE)) as u64;
+        station.clock.compare(tick, Clock::now());
+        station.work(Counts::default(), tick, None)?;
+    }
+}
+
+fn run() -> Result<(), String> {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments.is_empty() || arguments.iter().any(|argument| argument == "--help" || argument == "-h") {
+        print!("{HELP}");
+        return Ok(());
+    }
+    if arguments.iter().any(|argument| argument == "--version") {
+        println!("glint {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let config = Config::parse(arguments)?;
+    if !config.ignored.is_empty() {
+        eprintln!("ignored, because Glint has no use for it: {}", config.ignored.join(" "));
+    }
+    let mut station = Station::new(&config)?;
+    let result = match &config.input {
+        Input::Recording { name, throttled } => {
+            let result = if name == "-" { replay(io::stdin().lock(), &config, *throttled, &mut station) } else { File::open(name).and_then(|file| replay(file, &config, *throttled, &mut station)) };
+            result.map_err(|error| (error.kind(), format!("{name}: {error}")))
+        }
+        Input::Radio(settings) => Radio::start(settings).and_then(|radio| receive(radio, &config, &mut station)).map_err(|error| (error.kind(), error.to_string())),
+        Input::Network => relay(&mut station).map_err(|error| (error.kind(), error.to_string())),
+    };
+    match result {
+        // Whoever reads our output has heard enough, as `head` does.
+        Err((ErrorKind::BrokenPipe, _)) => Ok(()),
+        result => result.map_err(|(_, message)| message),
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("glint: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_time_of_day_follows_the_quickest_samples() {
+        let mut clock = Clock { zero: 1000.0 };
+        // Usually 100 ms late, now and then only 20 ms.
+        for block in 1..=2000u32 {
+            let late = if block % 10 == 0 { 0.02 } else { 0.1 };
+            clock.compare(u64::from(block) * SECOND / 40, 1000.0 + f64::from(block) / 40.0 + late);
+        }
+        assert!((clock.zero - 1000.02).abs() < 0.006, "{clock:?}");
+        // Somebody corrects the clock by an hour, and back again.
+        clock.compare(51 * SECOND, 4651.0);
+        assert!((clock.time(51 * SECOND) - 4651.0).abs() < 0.001);
+        clock.compare(52 * SECOND, 1052.0);
+        assert!((clock.time(52 * SECOND) - 1052.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn duties_come_regularly() {
+        let mut every = Every { next: 10 };
+        let due: Vec<u64> = (0..60).filter(|&now| every.is_due(now, 10)).collect();
+        assert_eq!(due, [10, 20, 30, 40, 50]);
+        // After a long pause, once is enough.
+        assert_eq!((95..125).filter(|&now| every.is_due(now, 10)).collect::<Vec<_>>(), [95, 100, 110, 120]);
+    }
+
+    #[test]
+    fn the_year_is_near_enough() {
+        assert!((year(1_798_224_000.0) - 2026.98).abs() < 0.01, "{}", year(1_798_224_000.0));
+    }
+}

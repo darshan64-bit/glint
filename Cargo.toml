@@ -1,0 +1,26 @@
+[package]
+name = "glint"
+version = "0.1.0"
+edition = "2021"
+description = "A 1090 MHz Mode S and ADS-B decoder for the Raspberry Pi and other small Linux computers"
+license = "MIT"
+rust-version = "1.82"
+readme = "README.md"
+keywords = ["ads-b", "mode-s", "rtl-sdr", "aviation", "raspberry-pi"]
+categories = ["command-line-utilities"]
+publish = false
+
+# No dependencies on purpose: less memory, quick builds, and nothing to audit but this repository.
+[dependencies]
+
+# No link-time optimisation: a Raspberry Pi with 512 MB of memory has to be able to build this.
+[profile.release]
+opt-level = 3
+codegen-units = 1
+panic = "abort"
+
+# The tests work through millions of samples: without optimisation they take minutes on a Raspberry Pi.
+# Less debug information, for the same Raspberry Pi: it fits into the memory and builds much faster.
+[profile.dev]
+opt-level = 2
+debug = "line-tables-only"

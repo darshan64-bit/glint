@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 440" width="760" height="440" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
+<title id="t">Percent of DF 17 messages received at different strengths, artificial signals</title>
+<desc id="d">Glint: 4.2 percent at 6 dB, 23 percent at 7 dB, 58.5 percent at 8 dB, 85.3 percent at 9 dB, 97.5 percent at 10 dB, 99.6 percent at 11 dB, 99.8 percent at 12 dB, 100 percent at 13 dB, 100 percent at 14 dB, 100 percent at 16 dB; readsb: 0 percent at 6 dB, 0.2 percent at 7 dB, 1 percent at 8 dB, 11 percent at 9 dB, 38.4 percent at 10 dB, 71.1 percent at 11 dB, 89.9 percent at 12 dB, 98.4 percent at 13 dB, 99.7 percent at 14 dB, 100 percent at 16 dB; readsb, most sensitive settings: 0.1 percent at 6 dB, 0.3 percent at 7 dB, 3.6 percent at 8 dB, 22.3 percent at 9 dB, 55.8 percent at 10 dB, 84.7 percent at 11 dB, 95.7 percent at 12 dB, 99.5 percent at 13 dB, 99.7 percent at 14 dB, 100 percent at 16 dB</desc>
+<style>
+.surface{fill:#ffffff}.ink{fill:#191919}.soft{fill:#666666}.grid{stroke:#e7e7e7}.base{stroke:#c2c2c2}
+.s0{stroke:#257de0}.d0{fill:#257de0}.s1{stroke:#f47230}.d1{fill:#f47230}.s2{stroke:#00b894}.d2{fill:#00b894}.ring{stroke:#ffffff}
+@media (prefers-color-scheme:dark){.surface{fill:#191919}.ink{fill:#efefef}.soft{fill:#9c9c9c}.grid{stroke:#303030}.base{stroke:#474747}
+.s0{stroke:#338ced}.d0{fill:#338ced}.s1{stroke:#e76624}.d1{fill:#e76624}.s2{stroke:#00a888}.d2{fill:#00a888}.ring{stroke:#191919}}
+</style>
+<rect class="surface" width="760" height="440" rx="8"/>
+<text class="ink" x="20" y="30" font-size="16" font-weight="600">Glint reads DF 17 messages that are 2.5 dB weaker</text>
+<text class="soft" x="20" y="51" font-size="13">Percent of the messages received. Artificial signals, 1,000 messages for every point.</text>
+<line class="s0" x1="20" y1="76" x2="38" y2="76" stroke-width="2" stroke-linecap="round"/><circle class="d0" cx="29" cy="76" r="4"/><text class="soft" x="45" y="80" font-size="12">Glint</text>
+<line class="s1" x1="104.0" y1="76" x2="122.0" y2="76" stroke-width="2" stroke-linecap="round"/><circle class="d1" cx="113.0" cy="76" r="4"/><text class="soft" x="129.0" y="80" font-size="12">readsb</text>
+<line class="s2" x1="194.6" y1="76" x2="212.6" y2="76" stroke-width="2" stroke-linecap="round"/><circle class="d2" cx="203.6" cy="76" r="4"/><text class="soft" x="219.6" y="80" font-size="12">readsb, most sensitive settings</text>
+<line class="base" x1="52" x2="736" y1="388.0" y2="388.0" stroke-width="1"/><text class="soft" x="44" y="392.0" font-size="12" text-anchor="end">0</text>
+<line class="grid" x1="52" x2="736" y1="318.0" y2="318.0" stroke-width="1"/><text class="soft" x="44" y="322.0" font-size="12" text-anchor="end">25</text>
+<line class="grid" x1="52" x2="736" y1="248.0" y2="248.0" stroke-width="1"/><text class="soft" x="44" y="252.0" font-size="12" text-anchor="end">50</text>
+<line class="grid" x1="52" x2="736" y1="178.0" y2="178.0" stroke-width="1"/><text class="soft" x="44" y="182.0" font-size="12" text-anchor="end">75</text>
+<line class="grid" x1="52" x2="736" y1="108.0" y2="108.0" stroke-width="1"/><text class="soft" x="44" y="112.0" font-size="12" text-anchor="end">100 %</text>
+<text class="soft" x="52.0" y="408" font-size="12" text-anchor="middle">6 dB</text>
+<text class="soft" x="188.8" y="408" font-size="12" text-anchor="middle">8 dB</text>
+<text class="soft" x="325.6" y="408" font-size="12" text-anchor="middle">10 dB</text>
+<text class="soft" x="462.4" y="408" font-size="12" text-anchor="middle">12 dB</text>
+<text class="soft" x="599.2" y="408" font-size="12" text-anchor="middle">14 dB</text>
+<text class="soft" x="736.0" y="408" font-size="12" text-anchor="middle">16 dB</text>
+<text class="soft" x="394.0" y="430" font-size="12" text-anchor="middle">strength of the pulses above the noise in 2.4 MHz</text>
+<polyline class="s2" fill="none" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="52.0,387.7 120.4,387.2 188.8,377.9 257.2,325.6 325.6,231.8 394.0,150.8 462.4,120.0 530.8,109.4 599.2,108.8 736.0,108.0"/>
+<circle class="d2 ring" cx="52.0" cy="387.7" r="5" stroke-width="2"/>
+<circle class="d2 ring" cx="120.4" cy="387.2" r="5" stroke-width="2"/>
+<circle class="d2 ring" cx="188.8" cy="377.9" r="5" stroke-width="2"/>
+<circle class="d2 ring" cx="257.2" cy="325.6" r="5" stroke-width="2"/>
+<circle class="d2 ring" cx="325.6" cy="231.8" r="5" stroke-width="2"/>
+<circle class="d2 ring" cx="394.0" cy="150.8" r="5" stroke-width="2"/>
+<circle class="d2 ring" cx="462.4" cy="120.0" r="5" stroke-width="2"/>
+<circle class="d2 ring" cx="530.8" cy="109.4" r="5" stroke-width="2"/>
+<circle class="d2 ring" cx="599.2" cy="108.8" r="5" stroke-width="2"/>
+<circle class="d2 ring" cx="736.0" cy="108.0" r="5" stroke-width="2"/>
+<polyline class="s1" fill="none" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="52.0,388.0 120.4,387.4 188.8,385.2 257.2,357.2 325.6,280.5 394.0,188.9 462.4,136.3 530.8,112.5 599.2,108.8 736.0,108.0"/>
+<circle class="d1 ring" cx="52.0" cy="388.0" r="5" stroke-width="2"/>
+<circle class="d1 ring" cx="120.4" cy="387.4" r="5" stroke-width="2"/>
+<circle class="d1 ring" cx="188.8" cy="385.2" r="5" stroke-width="2"/>
+<circle class="d1 ring" cx="257.2" cy="357.2" r="5" stroke-width="2"/>
+<circle class="d1 ring" cx="325.6" cy="280.5" r="5" stroke-width="2"/>
+<circle class="d1 ring" cx="394.0" cy="188.9" r="5" stroke-width="2"/>
+<circle class="d1 ring" cx="462.4" cy="136.3" r="5" stroke-width="2"/>
+<circle class="d1 ring" cx="530.8" cy="112.5" r="5" stroke-width="2"/>
+<circle class="d1 ring" cx="599.2" cy="108.8" r="5" stroke-width="2"/>
+<circle class="d1 ring" cx="736.0" cy="108.0" r="5" stroke-width="2"/>
+<polyline class="s0" fill="none" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="52.0,376.2 120.4,323.6 188.8,224.2 257.2,149.2 325.6,115.0 394.0,109.1 462.4,108.6 530.8,108.0 599.2,108.0 736.0,108.0"/>
+<circle class="d0 ring" cx="52.0" cy="376.2" r="5" stroke-width="2"/>
+<circle class="d0 ring" cx="120.4" cy="323.6" r="5" stroke-width="2"/>
+<circle class="d0 ring" cx="188.8" cy="224.2" r="5" stroke-width="2"/>
+<circle class="d0 ring" cx="257.2" cy="149.2" r="5" stroke-width="2"/>
+<circle class="d0 ring" cx="325.6" cy="115.0" r="5" stroke-width="2"/>
+<circle class="d0 ring" cx="394.0" cy="109.1" r="5" stroke-width="2"/>
+<circle class="d0 ring" cx="462.4" cy="108.6" r="5" stroke-width="2"/>
+<circle class="d0 ring" cx="530.8" cy="108.0" r="5" stroke-width="2"/>
+<circle class="d0 ring" cx="599.2" cy="108.0" r="5" stroke-width="2"/>
+<circle class="d0 ring" cx="736.0" cy="108.0" r="5" stroke-width="2"/>
+<text class="ink" x="337.6" y="129.0" font-size="12" font-weight="600" text-anchor="start">98 %</text>
+<text class="ink" x="337.6" y="294.5" font-size="12" font-weight="600" text-anchor="start">38 %</text>
+<text class="ink" x="315.6" y="227.8" font-size="12" font-weight="600" text-anchor="end">56 %</text>
+</svg>

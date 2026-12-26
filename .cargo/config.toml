@@ -1,0 +1,7 @@
+# Every 32-bit computer that Glint is made for has NEON, but Rust does not expect it.
+[target.armv7-unknown-linux-gnueabihf]
+rustflags = ["-C", "target-feature=+neon"]
+
+[target.armv7-unknown-linux-musleabihf]
+rustflags = ["-C", "target-feature=+neon"]
+linker = "rust-lld"

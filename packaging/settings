@@ -1,0 +1,15 @@
+# Settings of Glint. After a change:  sudo systemctl restart glint
+# This explains all options:          glint --help
+
+# The place of your antenna, for example "--lat 51.5074 --lon -0.1278". Without it Glint knows no distances and
+# cannot show aircraft on the ground.
+DECODER_OPTIONS=""
+
+# The stick, by its number or serial number, and how much it amplifies: a number from 0 to 49.6, or auto.
+RECEIVER_OPTIONS="--device 0 --gain auto"
+
+# The usual ports for feeders and other programs: 30002, 30003, 30004, 30005 and 30104.
+NET_OPTIONS="--net"
+
+# The files for maps. "--json-location-accuracy 1" rounds the place of your antenna in them to about a kilometre.
+JSON_OPTIONS=""
