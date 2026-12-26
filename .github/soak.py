@@ -127,6 +127,7 @@ while program.poll() is None:
             print(f"{len(looks)} hours: {looks[-1]}, {(time.monotonic() - began) / 60:.0f} minutes, {visits}", file=sys.stderr, flush=True)
 over.set()
 feeder.join()
+program.wait(60)
 spent = time.monotonic() - began
 log.seek(0)
 problems = [] if program.returncode == 0 else [f"Glint ended with {program.returncode}: {log.read()[-2000:]}"]
