@@ -155,6 +155,7 @@ struct Station {
     before: (Counts, Computing),
     refresh: Every,
     update: Every,
+    tune: Every,
     report: Every,
     minute: Every,
 }
@@ -190,6 +191,7 @@ impl Station {
             before: Default::default(),
             refresh: Every { next: SECOND },
             update: Every { next: SECOND },
+            tune: Every { next: SECOND },
             report: Every { next: 10 * SECOND },
             minute: Every { next: 60 * SECOND },
         })
@@ -237,15 +239,17 @@ impl Station {
         if self.files.as_ref().is_some_and(|files| self.update.is_due(tick, files.interval)) {
             self.write_aircraft(tick);
         }
+        if self.tune.is_due(tick, SECOND) {
+            if let Some(radio) = &mut radio {
+                radio.adjust(&std::mem::take(&mut self.heard))?;
+            }
+        }
         if self.minute.is_due(tick, 60 * SECOND) {
             self.collect(counts, radio.as_deref());
             self.statistics.next_minute(self.clock.time(tick));
             self.before = (counts, computing(radio.as_deref()));
         }
         if self.report.is_due(tick, 10 * SECOND) {
-            if let Some(radio) = &mut radio {
-                radio.adjust(&std::mem::take(&mut self.heard))?;
-            }
             self.collect(counts, radio.as_deref());
             self.write_statistics(tick, radio.as_deref());
         }

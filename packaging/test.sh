@@ -22,14 +22,32 @@ all_aircraft() { python3 "$files" files /run/readsb >/dev/null 2>&1; }
 
 sudo install -m 755 "$traffic" /usr/local/bin/traffic
 printf '#!/bin/sh\necho "Tuner gain set to 40.20 dB." >&2\nexec traffic steady=1 seconds=3600\n' | sudo tee /usr/local/bin/rtl_sdr >/dev/null
-sudo chmod 755 /usr/local/bin/rtl_sdr
+# Without a fixed gain, the samples come over a connection.
+sudo tee /usr/local/bin/rtl_tcp >/dev/null <<'END'
+#!/usr/bin/python3
+import signal, socket, subprocess, sys
+# The real one does not end either when it is asked to. It finishes with its client and waits for the next one.
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+server = socket.create_server(("127.0.0.1", int(sys.argv[sys.argv.index("-p") + 1])))
+client = server.accept()[0]
+client.sendall(b"RTL0\0\0\0\x05\0\0\0\x1d")
+subprocess.run(["traffic", "steady=1", "seconds=3600"], stdout=client)
+END
+sudo chmod 755 /usr/local/bin/rtl_sdr /usr/local/bin/rtl_tcp
 
 echo "== a new station"
 sudo apt-get install -yq "$package" | tail -4
 check "it starts by itself" within 10 active glint
-sudo sed -i 's/^DECODER_OPTIONS=.*/DECODER_OPTIONS="--lat 51.5 --lon -0.12"/; s/--gain auto/--gain 40/' /etc/default/glint
+sudo sed -i 's/^DECODER_OPTIONS=.*/DECODER_OPTIONS="--lat 51.5 --lon -0.12"/' /etc/default/glint
 sudo systemctl restart glint
 check "all aircraft are in the files" within 40 all_aircraft
+driver=$(pgrep -f /usr/local/bin/rtl_tcp)
+sudo sed -i 's/--gain auto/--gain 40/' /etc/default/glint
+sudo systemctl stop glint
+check "it has stopped properly" [ "$(systemctl show -p Result --value glint)" = success ]
+check "the driver is gone" [ ! -e "/proc/$driver" ]
+sudo systemctl start glint
+check "the same with a fixed gain" within 40 all_aircraft
 python3 "$files" files /run/readsb
 sleep 35
 check "it is alive after more than 30 seconds" active glint

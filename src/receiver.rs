@@ -3,9 +3,10 @@
 
 //! The radio: an RTL-SDR stick at this computer, or one at another computer.
 //!
-//! Glint does not talk to the stick itself. The program `rtl_sdr` does, which comes with the drivers of the stick in
-//! every Linux distribution. Glint starts it and gets the samples from it through a pipe, which costs little. When
-//! nobody reads from the pipe any more, the program ends, whatever has happened to Glint.
+//! Glint does not talk to the stick itself. Two programs do, which come with the drivers of the stick in every Linux
+//! distribution. With a fixed gain it is `rtl_sdr`: it writes the samples into a pipe, which costs the least, but it
+//! takes its settings only when it starts. If Glint is to look for the best gain, it is `rtl_tcp`: it takes orders
+//! while it runs, so that no sample is lost when the gain changes. Both end when Glint ends, whatever has happened.
 //!
 //! A thread of its own takes the samples and puts them into blocks of memory. So there is time to spare when the
 //! computer is busy with something else for a moment. And it watches the clock: if samples get lost on the way, the
@@ -17,7 +18,7 @@
 use crate::dsp::SAMPLE_RATE;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
@@ -89,9 +90,11 @@ impl Running {
         self.ended + self.program.as_ref().and_then(|program| Driver::computing(lock(program).id())).unwrap_or(0.0)
     }
 
-    /// The process is about to end, and its computing time will be gone with it.
-    fn end(&mut self) {
-        *self = Self { program: None, ended: self.computing() };
+    /// This process is about to end, and its computing time will be gone with it.
+    fn end(&mut self, program: &Arc<Mutex<Child>>) {
+        if self.program.as_ref().is_some_and(|running| Arc::ptr_eq(running, program)) {
+            *self = Self { program: None, ended: self.computing() };
+        }
     }
 }
 
@@ -178,28 +181,22 @@ impl Radio {
     /// Starts to receive.
     pub fn start(settings: &Settings) -> io::Result<Self> {
         match &settings.device {
-            Device::Stick(_) => {
-                let gains = Gains::USUAL;
-                let gain = gains.nearest(settings.gain.unwrap_or(AutomaticGain::FIRST));
-                let state = Arc::new(State::new(gain));
+            Device::Stick(stick) => {
+                let state = Arc::new(State::new(Gains::USUAL.nearest(settings.gain.unwrap_or(AutomaticGain::FIRST))));
+                let failed = |error: io::Error| match error.kind() {
+                    ErrorKind::Other => io::Error::other(format!("the radio does not start. {error}")),
+                    _ => error,
+                };
                 if settings.bias_tee {
-                    Driver::supply_power(settings, &state)?;
+                    Driver::supply_power(stick, &state).map_err(failed)?;
                 }
-                let driver = Driver::start(settings, gain, &state)?;
+                let (driver, gains) = Driver::start(stick, settings, &state).map_err(failed)?;
                 Self::receive(None, Source::Stick(driver, settings.clone()), state, gains, settings)
             }
             Device::Server(host, port) => {
                 let failed = |error: io::Error| io::Error::new(error.kind(), format!("{host}:{port}: {error}"));
                 let mut server = TcpStream::connect((host.as_str(), *port)).map_err(failed)?;
-                // It begins with four letters, the kind of tuner and the number of its gains.
-                let mut greeting = [0; 12];
-                server.set_read_timeout(Some(Self::TURN * Self::PATIENCE))?;
-                server.read_exact(&mut greeting).map_err(|_| io::Error::other("the radio does not answer"))?;
-                if !greeting.starts_with(b"RTL0") {
-                    return Err(io::Error::new(ErrorKind::InvalidData, "this is no server for RTL-SDR sticks"));
-                }
-                let number = |at: usize| u32::from_be_bytes([greeting[at], greeting[at + 1], greeting[at + 2], greeting[at + 3]]);
-                let gains = Gains::of(number(4), number(8) as usize);
+                let gains = Gains::greeting(&mut server)?;
                 let gain = gains.nearest(settings.gain.unwrap_or(AutomaticGain::FIRST));
                 let mut radio = Self::receive(Some(server.try_clone()?), Source::Server(server), Arc::new(State::new(gain)), gains, settings)?;
                 radio.command(Order::Rate, SAMPLE_RATE)?;
@@ -221,10 +218,8 @@ impl Radio {
     }
 
     fn command(&mut self, command: Order, value: u32) -> io::Result<()> {
-        let mut bytes = [command as u8, 0, 0, 0, 0];
-        bytes[1..].copy_from_slice(&value.to_be_bytes());
         let Some(server) = &mut self.server else { return Ok(()) };
-        server.write_all(&bytes).map_err(|error| io::Error::other(format!("the radio does not take commands: {error}")))
+        command.send(server, value).map_err(|error| io::Error::other(format!("the radio does not take commands: {error}")))
     }
 
     /// The next block of samples. `None` if there is none yet: then the caller has time for something else before it
@@ -275,13 +270,14 @@ impl Radio {
         self.state.computing.load(Ordering::Relaxed) as f64 / 1e6 + lock(&self.state.running).computing()
     }
 
-    /// Looks for a better gain, if that is left to Glint. This wants to know every ten seconds what was heard.
+    /// Looks for a better gain, if that is left to Glint. This wants to know every second what was heard.
     pub fn adjust(&mut self, heard: &Heard) -> io::Result<()> {
         let before = self.state.gain.load(Ordering::Relaxed);
         let Some(gain) = self.automatic.as_mut().map(|automatic| automatic.judge(heard, &self.gains, before)) else { return Ok(()) };
         if gain != before {
-            // A stick at this computer is told by the thread.
+            // A stick at this computer is told by the thread. What its driver said at the start does not count any more.
             self.state.gain.store(gain, Ordering::Relaxed);
+            self.state.decibels.store(i32::MIN, Ordering::Relaxed);
             self.command(Order::GainByNumber, gain as u32)?;
             eprintln!("gain set to {}", self.gains.decibels(gain).map_or(format!("step {gain}"), |gain| format!("{gain:.1} dB")));
         }
@@ -300,6 +296,14 @@ enum Order {
     GainByNumber = 0x0D,
 }
 
+impl Order {
+    fn send(self, radio: &mut TcpStream, value: u32) -> io::Result<()> {
+        let mut bytes = [self as u8, 0, 0, 0, 0];
+        bytes[1..].copy_from_slice(&value.to_be_bytes());
+        radio.write_all(&bytes)
+    }
+}
+
 /// The gains that a stick offers.
 #[derive(Clone, Debug, PartialEq)]
 struct Gains {
@@ -315,6 +319,19 @@ impl Gains {
             0.0, 0.9, 1.4, 2.7, 3.7, 7.7, 8.7, 12.5, 14.4, 15.7, 16.6, 19.7, 20.7, 22.9, 25.4, 28.0, 29.7, 32.8, 33.8, 36.4, 37.2, 38.6, 40.2, 42.1, 43.4, 43.9, 44.5, 48.0, 49.6,
         ],
     };
+
+    /// Reads how `rtl_tcp` begins: four letters, the kind of tuner and the number of its gains.
+    fn greeting(radio: &mut TcpStream) -> io::Result<Self> {
+        let mut greeting = [0; 12];
+        radio.set_read_timeout(Some(Radio::TURN * Radio::PATIENCE))?;
+        radio.read_exact(&mut greeting).map_err(|_| io::Error::other("the radio does not answer"))?;
+        radio.set_read_timeout(None)?;
+        if !greeting.starts_with(b"RTL0") {
+            return Err(io::Error::new(ErrorKind::InvalidData, "this is no server for RTL-SDR sticks"));
+        }
+        let number = |at: usize| u32::from_be_bytes([greeting[at], greeting[at + 1], greeting[at + 2], greeting[at + 3]]);
+        Ok(Self::of(number(4), number(8) as usize))
+    }
 
     fn of(tuner: u32, count: usize) -> Self {
         let usual = matches!(tuner, 5 | 6) && count == Self::USUAL.count;
@@ -364,17 +381,27 @@ impl Heard {
         self.noise += f64::from(power);
         self.measured += 1;
     }
+
+    fn add(&mut self, other: &Self) {
+        self.messages += other.messages;
+        self.overdriven += other.overdriven;
+        self.noise += other.noise;
+        self.measured += other.measured;
+    }
 }
 
 /// Looks for the best gain. It should be so high that the noise of the receiver covers the steps of its converter,
 /// which has only 8 bits. Any more is of no use, but makes near aircraft too loud.
+///
+/// It is found in the first seconds. After that it only changes for a good reason that lasts: the strength of the noise
+/// comes and goes, and so do near aircraft.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct AutomaticGain {
-    /// What was heard since the last change.
-    messages: u64,
-    overdriven: u64,
-    /// After a change to less, there is no change to more for so many calls.
-    rest: u32,
+    /// What was heard since the last decision, and for how many seconds.
+    heard: Heard,
+    seconds: u32,
+    /// Decisions so far.
+    count: u32,
 }
 
 impl AutomaticGain {
@@ -384,35 +411,34 @@ impl AutomaticGain {
     const NOISE: f64 = 1.6e-4;
     /// Above this, 26 dB below what the converter can take, only the range for strong signals gets smaller.
     const TOO_MUCH: f64 = 2.5e-3;
-    const REST: u32 = 90;
+    /// So many decisions belong to the search, one each second. After that there is one every five minutes.
+    const SEARCH: u32 = 10;
+    const PATIENCE: u32 = 300;
 
     /// The gain to use from now on.
     fn judge(&mut self, heard: &Heard, gains: &Gains, gain: usize) -> usize {
-        self.messages += heard.messages;
-        self.overdriven += heard.overdriven;
-        self.rest = self.rest.saturating_sub(1);
-        if heard.measured == 0 {
+        self.heard.add(heard);
+        self.seconds += 1;
+        let search = self.count < Self::SEARCH;
+        if self.heard.measured == 0 || !search && self.seconds < Self::PATIENCE {
             return gain;
         }
-        let noise = heard.noise / f64::from(heard.measured);
+        let Heard { messages, overdriven, noise, measured } = std::mem::take(&mut self.heard);
+        (self.seconds, self.count) = (0, self.count + 1);
+        let noise = noise / f64::from(measured);
         // The noise gets louder by as much as the gain is changed.
         let missing = |wanted: f64| 10.0 * (wanted / noise.max(1e-9)).log10();
-        let wanted = if self.messages >= 50 && 20 * self.overdriven > self.messages {
+        // A gain that has proven itself is only given up if the noise is 3 dB too weak, and no aircraft too loud.
+        let quiet = if search { noise < Self::NOISE } else { noise < Self::NOISE / 2.0 && 100 * overdriven <= messages };
+        if messages >= 50 && 10 * overdriven > messages && !search {
             gain.saturating_sub(1)
         } else if noise > Self::TOO_MUCH {
             gains.changed(gain, missing(Self::TOO_MUCH))
-        } else if noise < Self::NOISE && self.rest == 0 && 100 * self.overdriven <= self.messages {
+        } else if quiet {
             gains.changed(gain, missing(Self::NOISE))
         } else {
             gain
-        };
-        if wanted != gain {
-            *self = Self { rest: if wanted < gain { Self::REST } else { self.rest }, ..Self::default() };
-        } else if self.messages > 5000 {
-            // Only the last few minutes count.
-            (self.messages, self.overdriven) = (self.messages / 2, self.overdriven / 2);
         }
-        wanted
     }
 }
 
@@ -494,17 +520,8 @@ impl Source {
     /// Fills a block.
     fn read(&mut self, samples: &mut [u8]) -> io::Result<()> {
         match self {
-            Self::Stick(driver, _) => driver.samples.as_mut().ok_or(ErrorKind::NotConnected)?.read_exact(samples),
+            Self::Stick(driver, _) => driver.samples.read(samples),
             Self::Server(server) => server.read_exact(samples),
-        }
-    }
-
-    /// Sets another gain, if that is wanted. This takes about a second in which nothing is received: the driver takes
-    /// its settings only when it starts. Returns whether that was the case.
-    fn adjust(&mut self, state: &Arc<State>) -> io::Result<bool> {
-        match self {
-            Self::Stick(driver, settings) if driver.gain != state.gain.load(Ordering::Relaxed) => driver.renew(settings, state).map(|()| true),
-            _ => Ok(false),
         }
     }
 }
@@ -514,10 +531,7 @@ fn take_samples(mut source: Source, blocks: &SyncSender<Block>, state: &Arc<Stat
     // Without an error, the program has ended.
     let Err(error) = pass_on(&mut source, blocks, state) else { return };
     // The other end of the channel notices that this one is gone, and looks here why.
-    *lock(&state.reason) = match &mut source {
-        Source::Stick(driver, _) if driver.samples.is_some() => driver.last_words(),
-        _ => error.to_string(),
-    };
+    *lock(&state.reason) = error.to_string();
 }
 
 fn pass_on(source: &mut Source, blocks: &SyncSender<Block>, state: &Arc<State>) -> io::Result<()> {
@@ -535,15 +549,17 @@ fn pass_on(source: &mut Source, blocks: &SyncSender<Block>, state: &Arc<State>) 
         }
         if let Err(error) = source.read(block.as_mut().unwrap_or(&mut spare)) {
             block.into_iter().for_each(|samples| state.memory().give_back(samples));
-            // It has worked until now. So perhaps the stick was only unplugged for a moment.
-            let (Source::Stick(driver, settings), true) = (&mut *source, last.is_some_and(|last| last.elapsed() < Driver::HOPE)) else {
-                return Err(error);
-            };
+            let Source::Stick(driver, settings) = &mut *source else { return Err(error) };
+            let reason = driver.last_words();
+            // If it has worked until now, the stick was perhaps only unplugged for a moment.
+            if !last.is_some_and(|last| last.elapsed() < Driver::HOPE) {
+                return Err(io::Error::other(reason));
+            }
             if !std::mem::replace(&mut failed, true) {
-                eprintln!("the radio has stopped, starting it again. {}", driver.last_words());
+                eprintln!("the radio has stopped, starting it again. {reason}");
             }
             thread::sleep(Duration::from_secs(1));
-            driver.renew(settings, state)?;
+            driver.renew(settings, state);
             resumed = true;
             continue;
         }
@@ -572,7 +588,9 @@ fn pass_on(source: &mut Source, blocks: &SyncSender<Block>, state: &Arc<State>) 
                 state.off.store((off * 100.0) as i64, Ordering::Relaxed);
             }
         }
-        resumed = source.adjust(state)?;
+        if let Source::Stick(driver, _) = source {
+            driver.adjust(state.gain.load(Ordering::Relaxed));
+        }
     }
 }
 
@@ -581,61 +599,139 @@ pub fn computing_time(whose: &str) -> Option<u64> {
     std::fs::read_to_string(format!("/proc/{whose}/schedstat")).ok()?.split_whitespace().next()?.parse().ok()
 }
 
-/// The program that talks to the stick, and writes the samples into a pipe.
+/// The program that talks to the stick.
 #[derive(Debug)]
 struct Driver {
     program: Arc<Mutex<Child>>,
-    /// The other end of the pipe. The program ends when this is closed.
-    samples: Option<ChildStdout>,
+    samples: Samples,
     /// Listens to what the program says, and gives back its last words.
     listener: Option<thread::JoinHandle<String>>,
-    /// The number of the gain it was started with.
+    /// The number of the gain that it knows.
     gain: usize,
+    state: Arc<State>,
+}
+
+/// How the samples come from the driver.
+#[derive(Debug)]
+enum Samples {
+    /// From `rtl_sdr`. It ends when nobody reads any more.
+    Pipe(ChildStdout),
+    /// From `rtl_tcp`, which also takes orders here.
+    Connection(TcpStream),
+    /// It does not run, and this is why.
+    Nothing(String),
+}
+
+impl Samples {
+    fn read(&mut self, samples: &mut [u8]) -> io::Result<()> {
+        match self {
+            Self::Pipe(pipe) => pipe.read_exact(samples),
+            Self::Connection(connection) => connection.read_exact(samples),
+            Self::Nothing(_) => Err(ErrorKind::NotConnected.into()),
+        }
+    }
 }
 
 impl Driver {
     /// If it does not work any more, there are new attempts for so long.
     const HOPE: Duration = Duration::from_secs(60);
 
-    fn start(settings: &Settings, gain: usize, state: &Arc<State>) -> io::Result<Self> {
-        let Device::Stick(stick) = &settings.device else { return Err(ErrorKind::Unsupported.into()) };
+    /// Starts it with the gain that is wanted now. Also returns the gains that the stick offers.
+    fn start(stick: &str, settings: &Settings, state: &Arc<State>) -> io::Result<(Self, Gains)> {
+        let wanted = state.gain.load(Ordering::Relaxed);
         // 0 would leave the gain to the stick, which does not know what to listen to.
-        let decibels = Gains::USUAL.decibels(gain).unwrap_or(0.0).max(0.1);
-        let mut arguments = vec!["-d".to_owned(), stick.clone(), "-g".to_owned(), decibels.to_string()];
-        if settings.off != 0 {
-            arguments.extend(["-p".to_owned(), settings.off.to_string()]);
+        let decibels = Gains::USUAL.decibels(wanted).unwrap_or(AutomaticGain::FIRST).max(0.1).to_string();
+        let off = settings.off.to_string();
+        let mut arguments = vec!["-d", stick, "-g", &decibels, "-f", "1090000000", "-s", "2400000"];
+        if settings.gain.is_some() {
+            if settings.off != 0 {
+                arguments.extend(["-p", &off]);
+            }
+            // The size of its buffers is that of a block. It has 15 of them: 0.4 s, in 2 MB of memory.
+            arguments.extend(["-b", "131072", "-"]);
+            let mut driver = Self::run("rtl_sdr", &arguments, state)?;
+            driver.gain = wanted;
+            return Ok((driver, Gains::USUAL));
         }
-        // The size of its buffers is that of a block. It has 15 of them: 0.4 s, in 2 MB of memory.
-        arguments.extend(["-f", "1090000000", "-s", "2400000", "-b", "131072", "-"].map(str::to_owned));
-        let driver = Self::run("rtl_sdr", &arguments, gain, state)?;
-        lock(&state.running).program = Some(Arc::clone(&driver.program));
-        Ok(driver)
+        if settings.off != 0 {
+            arguments.extend(["-P", &off]);
+        }
+        // Any port that is free, and only for programs on this computer.
+        let address = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
+        let port = address.port().to_string();
+        // Its buffers are twice as big. If Glint is late, it keeps 32 more of them.
+        arguments.extend(["-a", "127.0.0.1", "-p", &port, "-b", "8", "-n", "32"]);
+        let mut driver = Self::run("rtl_tcp", &arguments, state)?;
+        // It answers as soon as the stick is ready.
+        let start = Instant::now();
+        let mut connection = loop {
+            match TcpStream::connect(address) {
+                Ok(connection) => break connection,
+                Err(_) if start.elapsed() < Radio::TURN * Radio::PATIENCE && matches!(lock(&driver.program).try_wait(), Ok(None)) => thread::sleep(Duration::from_millis(50)),
+                Err(_) => return Err(io::Error::other(driver.last_words())),
+            }
+        };
+        let gains = Gains::greeting(&mut connection)?;
+        driver.samples = Samples::Connection(connection);
+        // Another kind of tuner has other gains.
+        let gain = if wanted < gains.count { wanted } else { gains.nearest(AutomaticGain::FIRST) };
+        state.gain.store(gain, Ordering::Relaxed);
+        driver.adjust(gain);
+        Ok((driver, gains))
     }
 
-    /// Ends the program and starts it again, with the gain that is wanted now.
-    fn renew(&mut self, settings: &Settings, state: &Arc<State>) -> io::Result<()> {
-        lock(&state.running).end();
-        self.stop();
-        *self = Self::start(settings, state.gain.load(Ordering::Relaxed), state)?;
-        Ok(())
+    /// Starts it again. If that fails, the next attempt to read tells why.
+    fn renew(&mut self, settings: &Settings, state: &Arc<State>) {
+        let Device::Stick(stick) = &settings.device else { return };
+        match Self::start(stick, settings, state) {
+            Ok((driver, _)) => *self = driver,
+            Err(error) => self.samples = Samples::Nothing(error.to_string()),
+        }
+    }
+
+    /// Tells the program which gain is wanted, if that is news.
+    fn adjust(&mut self, gain: usize) {
+        if gain != self.gain {
+            if let Samples::Connection(connection) = &mut self.samples {
+                // If it does not take orders any more, it does not send samples either. Then it is started again.
+                let _ = Order::GainByNumber.send(connection, gain as u32);
+            }
+            self.gain = gain;
+        }
     }
 
     /// Switches on the power for an amplifier at the antenna. It stays on until the stick is unplugged.
-    fn supply_power(settings: &Settings, state: &Arc<State>) -> io::Result<()> {
-        let Device::Stick(stick) = &settings.device else { return Ok(()) };
-        let mut tool = Self::run("rtl_biast", &["-d", stick, "-b", "1"].map(str::to_owned), 0, state)?;
+    fn supply_power(stick: &str, state: &Arc<State>) -> io::Result<()> {
+        let mut tool = Self::run("rtl_biast", &["-d", stick, "-b", "1"], state)?;
         let result = lock(&tool.program).wait()?;
         if result.success() { Ok(()) } else { Err(io::Error::other(tool.last_words())) }
     }
 
-    fn run(program: &str, arguments: &[String], gain: usize, state: &Arc<State>) -> io::Result<Self> {
+    fn run(program: &str, arguments: &[&str], state: &Arc<State>) -> io::Result<Self> {
         let missing = |error: io::Error| match error.kind() {
             ErrorKind::NotFound => io::Error::new(ErrorKind::NotFound, format!("the program {program} is missing. It is in the package rtl-sdr of your Linux distribution")),
             kind => io::Error::new(kind, format!("cannot start the program {program}: {error}")),
         };
-        let mut program = Command::new(program).args(arguments).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(missing)?;
-        let (samples, output) = (program.stdout.take(), program.stderr.take());
-        let mut driver = Self { program: Arc::new(Mutex::new(program)), samples, listener: None, gain };
+        let mut command = Command::new(program);
+        if program == "rtl_tcp" {
+            // It waits for connections, so it would not notice that Glint has ended, and keep the stick for itself.
+            // This tool, which is part of nearly every Linux, tells the system to end it then. If it was only asked to
+            // end, it would finish with this connection and wait for the next one.
+            let with_glint = ["--pdeathsig", "KILL"];
+            let there = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|folder| folder.join(program).is_file());
+            if there && Command::new("setpriv").args(with_glint).arg("true").stderr(Stdio::null()).status().is_ok_and(|result| result.success()) {
+                command = Command::new("setpriv");
+                command.args(with_glint).arg(program);
+            }
+            // It notes every order. Nobody would read that.
+            command.stdout(Stdio::null());
+        } else {
+            command.stdout(Stdio::piped());
+        }
+        let mut child = command.args(arguments).stdin(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(missing)?;
+        let (samples, output) = (child.stdout.take().map_or(Samples::Nothing(String::new()), Samples::Pipe), child.stderr.take());
+        let mut driver = Self { program: Arc::new(Mutex::new(child)), samples, listener: None, gain: usize::MAX, state: Arc::clone(state) };
+        lock(&state.running).program = Some(Arc::clone(&driver.program));
         if let Some(output) = output {
             let state = Arc::clone(state);
             driver.listener = Some(thread::Builder::new().name("driver".to_owned()).stack_size(64 * 1024).spawn(move || listen(output, &state.decibels))?);
@@ -653,21 +749,30 @@ impl Driver {
 
     /// Lets the program end, and waits for it.
     fn stop(&mut self) {
-        // It ends as soon as it finds out that nobody reads any more.
-        drop(self.samples.take());
-        for _ in 0..60 {
-            if let Ok(Some(_)) = lock(&self.program).try_wait() {
-                return;
+        lock(&self.state.running).end(&self.program);
+        // `rtl_sdr` ends as soon as it finds out that nobody reads any more. `rtl_tcp` would wait for the next one.
+        if let Samples::Pipe(pipe) = std::mem::replace(&mut self.samples, Samples::Nothing(String::new())) {
+            drop(pipe);
+            for _ in 0..60 {
+                if let Ok(Some(_)) = lock(&self.program).try_wait() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
             }
-            thread::sleep(Duration::from_millis(50));
         }
         let mut program = lock(&self.program);
         let _ = program.kill();
         let _ = program.wait();
     }
 
-    /// The last things that the program has said before it ended, usually why it does not work.
+    /// Ends the program, and returns the last things that it has said: usually why it does not work.
     fn last_words(&mut self) -> String {
+        if let Samples::Nothing(reason) = &self.samples {
+            if !reason.is_empty() {
+                return reason.clone();
+            }
+        }
+        self.stop();
         format!("Its driver says: {}", self.listener.take().and_then(|listener| listener.join().ok()).unwrap_or_default())
     }
 }
@@ -789,15 +894,28 @@ mod tests {
             all
         };
         let mut automatic = AutomaticGain::default();
-        let mut judge = |heard: Heard| automatic.judge(&heard, &Gains::USUAL, 20);
-        // A little too quiet: one step more. 6 dB too quiet: from 37.2 to 43.4 dB.
-        assert_eq!((judge(heard(100, 0, 1.5e-4)), judge(heard(100, 0, 4e-5))), (21, 24));
-        assert_eq!((judge(heard(100, 0, 4e-4)), judge(heard(100, 4, 4e-4))), (20, 20));
-        // Too many are too loud: less, and no more for a while.
-        assert_eq!(judge(heard(100, 20, 4e-4)), 19);
-        assert_eq!((0..100).position(|_| judge(heard(10, 0, 1e-4)) > 20), Some(AutomaticGain::REST as usize - 1));
-        // Three loud ones out of ten say nothing yet. Very much noise does: 6 dB less.
-        assert_eq!((judge(heard(10, 3, 4e-4)), judge(heard(0, 0, 1e-2)), judge(Heard::default())), (20, 16, 20));
+        // At first every second counts. A little too quiet: one step more. 6 dB too quiet: from 37.2 to 43.4 dB.
+        // Loud noise: 6 dB less. Loud aircraft do not count yet.
+        let search = [heard(0, 0, 1.5e-4), heard(0, 0, 4e-5), heard(0, 0, 1e-2), heard(100, 50, 4e-4), Heard::default()];
+        assert_eq!(search.map(|heard| automatic.judge(&heard, &Gains::USUAL, 20)), [21, 24, 16, 20, 20]);
+        while automatic.count < AutomaticGain::SEARCH {
+            assert_eq!(automatic.judge(&heard(0, 0, 4e-4), &Gains::USUAL, 20), 20);
+        }
+        // Later it takes minutes, and more than a little.
+        let mut later = |heard: Heard| {
+            (1..AutomaticGain::PATIENCE).for_each(|second| assert_eq!(automatic.judge(&heard, &Gains::USUAL, 20), 20, "second {second}"));
+            automatic.judge(&heard, &Gains::USUAL, 20)
+        };
+        assert_eq!([heard(2, 0, 1e-4), heard(2, 0, 4e-5), heard(2, 0, 1e-2)].map(&mut later), [20, 24, 16]);
+        // Half of the messages are too loud. But if there are only a few, that says nothing.
+        assert_eq!((later(heard(2, 1, 4e-4)), later(heard(0, 0, 4e-4))), (19, 20));
+        // Little noise, but one of twenty is too loud: both have to put up with it.
+        let mut second = 0;
+        let mut now = || {
+            second += 1;
+            heard(20, u64::from(second % 20 == 0) * 20, 4e-5)
+        };
+        assert!((0..3 * AutomaticGain::PATIENCE).all(|_| automatic.judge(&now(), &Gains::USUAL, 20) == 20));
         // At the ends, and with a stick whose gains are not known.
         let other = Gains::of(3, 7);
         assert_eq!((Gains::USUAL.changed(28, 3.0), Gains::USUAL.changed(0, -3.0), other.changed(3, 9.0), other.changed(3, -9.0), other.changed(6, 1.0)), (28, 0, 4, 2, 6));
@@ -849,7 +967,7 @@ mod tests {
 
     /// Runs a shell in place of the driver.
     fn shell(script: &str, state: &Arc<State>) -> Driver {
-        Driver::run("sh", &["-c".to_owned(), script.to_owned()], 3, state).unwrap()
+        Driver::run("sh", &["-c", script], state).unwrap()
     }
 
     #[test]
@@ -858,15 +976,17 @@ mod tests {
         // Like the real one, it writes until nobody reads any more.
         let mut driver = shell("echo Found a stick >&2; exec cat /dev/zero", &state);
         let mut samples = vec![1; 2 * SAMPLES];
-        driver.samples.as_mut().unwrap().read_exact(&mut samples).unwrap();
+        driver.samples.read(&mut samples).unwrap();
         assert!(samples.iter().all(|&sample| sample == 0));
         assert!(Driver::computing(lock(&driver.program).id()).is_some());
         let start = Instant::now();
         driver.stop();
         assert!(start.elapsed() < Duration::from_secs(2) && lock(&driver.program).try_wait().unwrap().is_some());
         // One that ends by itself, and why.
-        assert_eq!(shell("echo; echo No supported devices found. >&2; exit 1", &state).last_words(), "Its driver says: No supported devices found.");
-        let error = Driver::run("a-program-that-does-not-exist", &[], 0, &state).unwrap_err().to_string();
+        let mut driver = shell("echo >&2; echo No supported devices found. >&2; exit 1", &state);
+        assert!(driver.samples.read(&mut [0]).is_err());
+        assert_eq!(driver.last_words(), "Its driver says: No supported devices found.");
+        let error = Driver::run("a-program-that-does-not-exist", &[], &state).unwrap_err().to_string();
         assert!(error.contains("a-program-that-does-not-exist is missing") && error.contains("rtl-sdr"), "{error}");
     }
 
@@ -887,19 +1007,17 @@ mod tests {
         let mut before = 0.0;
         for _ in 0..2 {
             let mut driver = shell("i=0; while [ $i -lt 200000 ]; do i=$((i + 1)); done; exec cat /dev/zero", &state);
-            lock(&state.running).program = Some(Arc::clone(&driver.program));
             // It has done its work when the first sample arrives.
-            driver.samples.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+            driver.samples.read(&mut [0]).unwrap();
             let now = lock(&state.running).computing();
             assert!(now > before, "{now} after {before}");
-            lock(&state.running).end();
             driver.stop();
             before = lock(&state.running).computing();
             assert!(before >= now, "{before} after {now}");
         }
     }
 
-    /// While the gain is changed, nothing is received.
+    /// The driver was started again.
     #[test]
     fn a_break_is_noticed_at_once() {
         let mut watch = Watch::new();

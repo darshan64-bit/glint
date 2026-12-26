@@ -195,11 +195,11 @@ fn a_recording_leaves_files() {
     wait_for(&folder.join("stats.json"), &["\"samples_processed\":2400000", "\"global_ok\":1"]);
 }
 
-/// The samples of a stick come from the program `rtl_sdr`. This replaces it by a script, which runs in the folder, and
-/// starts Glint. What it says goes to the file `log`.
-fn with_driver(folder: &Path, script: &str, arguments: &[&str]) -> Program {
+/// The samples of a stick come from the program `rtl_sdr` or `rtl_tcp`. This replaces it by a script, which runs in the
+/// folder, and starts Glint. What it says goes to the file `log`.
+fn with_driver(folder: &Path, driver: &str, script: &str, arguments: &[&str]) -> Program {
     use std::os::unix::fs::PermissionsExt;
-    let program = folder.join("rtl_sdr");
+    let program = folder.join(driver);
     std::fs::write(&program, format!("#!/bin/sh\ncd '{}'\n{script}", folder.display())).expect("a file");
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("it can be started");
     let child = Command::new(env!("CARGO_BIN_EXE_glint"))
@@ -220,10 +220,10 @@ fn a_stick_at_this_computer() {
     std::fs::create_dir_all(&folder).expect("a folder");
     std::fs::write(folder.join("recording"), second()).expect("a file");
     let script = "echo \"$@\" > arguments\necho 'Tuner gain set to 40.20 dB.' >&2\nwhile cat recording; do sleep 0.5; done\n";
-    let _program = with_driver(&folder, script, &["--device", "00000001", "--gain", "40", "--ppm", "-3"]);
+    let _program = with_driver(&folder, "rtl_sdr", script, &["--device", "00000001", "--gain", "40", "--ppm", "-3"]);
     wait_for(&folder.join("aircraft.json"), &["\"flight\":\"GLT42   \"", "\"squawk\":\"4321\""]);
     wait_for(&folder.join("stats.json"), &["\"gain_db\":40.2"]);
-    assert_eq!(std::fs::read_to_string(folder.join("arguments")).expect("a file"), "-d 00000001 -g 40.2 -p -3 -f 1090000000 -s 2400000 -b 131072 -\n");
+    assert_eq!(std::fs::read_to_string(folder.join("arguments")).expect("a file"), "-d 00000001 -g 40.2 -f 1090000000 -s 2400000 -p -3 -b 131072 -\n");
 }
 
 /// The stick is unplugged for a moment, and later its driver hangs. The other programs stay connected all the time, and
@@ -244,7 +244,7 @@ esac
     std::fs::write(folder.join("recording"), second()).expect("a file");
     std::fs::write(folder.join("later"), record(&[frames::squitter(17, 5, AIRLINER, frames::callsign("GLT43"))])).expect("a file");
     let [port] = free_ports();
-    let _program = with_driver(&folder, SCRIPT, &["--gain", "40", "--net-sbs-port", &port.to_string()]);
+    let _program = with_driver(&folder, "rtl_sdr", SCRIPT, &["--gain", "40", "--net-sbs-port", &port.to_string()]);
     let client = connect(port);
     let log = folder.join("log");
     wait_for(&log, &["the radio has stopped, starting it again. Its driver says: The stick is gone.\n", "the radio works again after "]);
@@ -256,6 +256,57 @@ esac
     assert!(lines.map(|line| line.expect("a line")).any(|line| line.contains("GLT43")));
     wait_for(&folder.join("aircraft.json"), &["\"flight\":\"GLT43   \"", "\"squawk\":\"4321\""]);
     assert_eq!(std::fs::read_to_string(log).expect("a file").matches("the radio works again after ").count(), 2);
+}
+
+/// Without a fixed gain, the driver is `rtl_tcp`. The script only notes down how it was started. The test itself takes
+/// its place at the port that Glint has chosen, and its noise follows the gain.
+#[test]
+fn the_gain_changes_without_a_break() {
+    let folder = folder("gain");
+    std::fs::create_dir_all(&folder).expect("a folder");
+    let program = with_driver(&folder, "rtl_tcp", "trap '' TERM; echo $$ > process; echo \"$@\" > new; mv new arguments; exec sleep 60\n", &["--ppm", "2"]);
+    let arguments = folder.join("arguments");
+    // Sends samples until this is true, as fast as a real one. Returns how it was started and the orders.
+    let serve = |enough: &dyn Fn(&[[u8; 5]]) -> bool| {
+        let started = wait_for(&arguments, &["-n 32\n"]);
+        std::fs::remove_file(&arguments).expect("a file");
+        let port = started.split_once("-p ").and_then(|(_, rest)| rest.split(' ').next()?.parse::<u16>().ok()).expect("a port");
+        let (mut stream, _) = TcpListener::bind(("127.0.0.1", port)).expect("the port is free").accept().expect("Glint connects");
+        stream.write_all(b"RTL0\0\0\0\x05\0\0\0\x1D").expect("Glint reads");
+        stream.set_nonblocking(true).expect("no waiting");
+        let (mut orders, mut noise, start) = (Vec::new(), Vec::new(), Instant::now());
+        for count in 1.. {
+            let mut order = [0; 5];
+            while stream.read_exact(&mut order).is_ok() {
+                orders.push(order);
+                // The gains 42.1, 43.4, 43.9, 44.5, 48.0 and 49.6 dB. At the first one, the noise is 4.7 dB too weak.
+                let more = [0.0, 1.3, 1.8, 2.4, 5.9, 7.5][usize::from(order[4]) - 23];
+                noise = Receiver::new(Filter::Steep, 0.6 * 10f64.powf(more / 20.0), 4).record(&[], SAMPLE_RATE as usize / 20);
+            }
+            if enough(&orders) {
+                return (started.replace(&port.to_string(), "PORT"), orders);
+            }
+            stream.set_nonblocking(false).and_then(|()| stream.write_all(&noise)).and_then(|()| stream.set_nonblocking(true)).expect("Glint reads");
+            thread::sleep((Duration::from_millis(50) * count).saturating_sub(start.elapsed()));
+        }
+        unreachable!()
+    };
+    let stats = folder.join("stats.json");
+    let (started, orders) = serve(&|_| std::fs::read_to_string(&stats).is_ok_and(|text| text.contains("\"gain_db\":48.0") && text.contains("\"samples_lost\":0")));
+    assert_eq!(started, "-d 0 -g 42.1 -f 1090000000 -s 2400000 -P 2 -a 127.0.0.1 -p PORT -b 8 -n 32\n");
+    assert_eq!(orders, [[13, 0, 0, 0, 23], [13, 0, 0, 0, 27]]);
+    // The connection has ended. Glint starts the driver again, and remembers the gain.
+    let (started, orders) = serve(&|_| std::fs::read_to_string(folder.join("log")).is_ok_and(|text| text.contains("the radio works again after ")));
+    assert!(started.starts_with("-d 0 -g 48 ") && orders == [[13, 0, 0, 0, 27]], "{started} {orders:?}");
+    // Glint is killed without a chance to clean up. The driver must not keep the stick for itself, even if it does not
+    // end when it is asked to.
+    let process = std::fs::read_to_string(folder.join("process")).expect("a file");
+    drop(program);
+    let start = Instant::now();
+    while Path::new("/proc").join(process.trim()).exists() {
+        assert!(start.elapsed() < Duration::from_secs(10), "the driver is still there");
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]
