@@ -79,12 +79,13 @@ seconds. `glint --version` tells which version you have. [What is new](docs/CHAN
 | tar1090 | reads the files in `/run/readsb` | current version, with a browser |
 | graphs1090 | reads the files in `/run/readsb` | current version |
 | ultrafeeder, readsb | take messages from port 30005 | current version |
+| piaware of FlightAware | takes messages from port 30005 | its receiving part, `faup1090`, current version |
 | My Sky | reads the files in `/run/readsb` | current version, with a browser, and at a station |
 | mlat-client of ADSBexchange and RadarBox | port 30005, results back to port 30104 | at a station |
 | Flightradar24, AirNav RadarBox, Plane Finder, ADSBexchange | take messages from port 30005 | at a station |
 | feed.map.flights | Glint connects to it | at a station |
 
-Not tested yet: FlightAware's piaware, Virtual Radar Server and others. If you try one, please tell us how it went.
+Not tested yet: Virtual Radar Server and others. If you try one, please tell us how it went.
 
 | Port | Contents |
 |---|---|

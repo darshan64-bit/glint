@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   compatibility:
-    name: tar1090, graphs1090, ultrafeeder, My Sky
+    name: tar1090, graphs1090, ultrafeeder, piaware, My Sky
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -27,6 +27,12 @@ jobs:
           docker run -d --name ultrafeeder --add-host host.docker.internal:host-gateway -p 8080:80 \
             -e READSB_NET_ENABLE=true -e READSB_NET_CONNECTOR=host.docker.internal,30005,beast_in -e READSB_LAT=51.5 -e READSB_LON=-0.12 \
             ghcr.io/sdr-enthusiasts/docker-adsb-ultrafeeder:latest
+      - name: The receiving part of FlightAware's piaware takes messages from port 30005
+        run: |
+          sudo apt-get update -q > /dev/null && sudo apt-get install -yq libncurses-dev pkg-config > /dev/null
+          git clone -q --depth 1 https://github.com/flightaware/dump1090 flightaware
+          make -C flightaware RTLSDR=no BLADERF=no HACKRF=no LIMESDR=no faup1090 2>&1 | tail -3
+          python3 .github/compatibility.py piaware flightaware/faup1090
       - name: Install tar1090 and graphs1090
         run: |
           set -o pipefail

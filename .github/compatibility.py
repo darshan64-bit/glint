@@ -48,6 +48,27 @@ def look(url, picture, rows_of_the_list, expected):
     assert any("GLINT3" in row for row in rows)
 
 
+def piaware(program):
+    """The part of FlightAware's piaware that reads from the decoder. It says what it would report, and nothing is sent."""
+    start = [program, "--net-bo-ipaddr", "127.0.0.1", "--net-bo-port", "30005", "--lat", "51.5", "--lon", "-0.12", "--stdout"]
+    try:
+        text = subprocess.run(start, stdout=subprocess.PIPE, timeout=75, check=False).stdout
+    except subprocess.TimeoutExpired as over:
+        text = over.stdout or b""
+    seen = {}
+    for line in text.decode().splitlines():
+        parts = line.split("\t")
+        report = dict(zip(parts[::2], parts[1::2]))
+        if "hexid" in report:
+            seen.setdefault(report["hexid"], {}).update(report)
+    print(len(text.splitlines()), "reports about", len(seen), "aircraft")
+    for address, report in sorted(seen.items()):
+        print("  ", address, {name: value for name, value in report.items() if name not in ("_v", "clock", "hexid")})
+    assert len(seen) == 12, "aircraft are missing"
+    assert sum("position" in report for report in seen.values()) == 11, "positions are missing"
+    assert any("GLINT3" in report.get("ident", "") for report in seen.values()), "callsigns are missing"
+
+
 def graphs(folder):
     """The database behind the graphs contains numbers."""
     missing = []
@@ -68,4 +89,4 @@ elif command == "mysky":
     # Its list contains the aircraft whose place is known.
     look(*rest, ".row", 11)
 else:
-    {"files": files, "graphs": graphs}[command](*rest)
+    {"files": files, "graphs": graphs, "piaware": piaware}[command](*rest)
