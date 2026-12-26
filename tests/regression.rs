@@ -49,9 +49,9 @@ fn digits(hex: &str) -> Vec<u8> {
     (0..hex.len()).step_by(2).map(|at| u8::from_str_radix(&hex[at..at + 2], 16).expect("digits")).collect()
 }
 
-/// Decodes a recording. `least` tells how many messages of each format have to be found. Returns how many answers to a
-/// radar name the wrong one: nothing protects its code.
-fn check(name: &str, recording: &[u8], list: &str, least: &[(u8, usize)]) -> usize {
+/// Decodes a recording. `before` tells how many messages of each format have been found in it so far. Returns how many
+/// answers to a radar name the wrong one: nothing protects its code.
+fn check(name: &str, recording: &[u8], list: &str, before: &[(u8, usize)]) -> usize {
     let (mut sent, mut cast) = (Vec::new(), Vec::new());
     for line in list.lines().filter(|line| !line.starts_with('#')) {
         let words: Vec<&str> = line.split(' ').collect();
@@ -87,9 +87,12 @@ fn check(name: &str, recording: &[u8], list: &str, least: &[(u8, usize)]) -> usi
     println!("{name}: {} of {} messages, {other_radar} name another radar, by format: {found:?}", listener.heard.len() - invented.len(), sent.len());
     assert!(invented.is_empty(), "{name}: never sent: {invented:#?}");
     assert!(found.keys().all(|format| matches!(format, 0 | 4 | 5 | 11 | 16 | 17 | 18 | 20 | 21)), "{name}: a format that Glint does not know: {found:?}");
-    for (format, least) in least {
-        let found = found.get(format).copied().unwrap_or(0);
-        assert!(found >= *least, "{name}: only {found} messages of format {format}, not {least}");
+    // Computers round differently, so single messages at the edge may come and go.
+    let (now, all) = (found.values().sum::<usize>(), before.iter().map(|(_, count)| count).sum::<usize>());
+    assert!(now + all / 100 >= all, "{name}: only {now} messages, not {all}");
+    for (format, before) in before {
+        let now = found.get(format).copied().unwrap_or(0);
+        assert!(now + 1 + before / 50 >= *before, "{name}: only {now} messages of format {format}, not {before}");
     }
 
     // What is known of the aircraft in the end.
@@ -106,37 +109,37 @@ fn check(name: &str, recording: &[u8], list: &str, least: &[(u8, usize)]) -> usi
 }
 
 macro_rules! check {
-    ($name:literal, $least:expr) => {
-        check($name, include_bytes!(concat!("recordings/", $name, ".iq")), include_str!(concat!("recordings/", $name, ".txt")), &$least)
+    ($name:literal, $($before:expr),*) => {
+        check($name, include_bytes!(concat!("recordings/", $name, ".iq")), include_str!(concat!("recordings/", $name, ".txt")), &[$($before),*])
     };
 }
 
 #[test]
 fn every_format() {
-    check!("formats", []);
+    assert_eq!(check!("formats", (0, 20), (4, 19), (5, 18), (11, 52), (16, 20), (17, 97), (18, 98), (20, 20), (21, 19)), 0);
 }
 
 #[test]
 fn weak_messages() {
-    check!("weak", []);
+    assert!(check!("weak", (0, 22), (4, 30), (5, 29), (11, 87), (16, 35), (17, 157), (20, 40), (21, 24)) <= 4);
 }
 
 #[test]
 fn noise_in_gusts() {
-    check!("gusts", []);
+    assert!(check!("gusts", (0, 32), (4, 17), (5, 41), (11, 76), (16, 25), (17, 134), (20, 32), (21, 21)) <= 4);
 }
 
 #[test]
 fn a_busy_sky() {
-    check!("crowd", []);
+    assert!(check!("crowd", (0, 12), (4, 12), (5, 9), (11, 33), (16, 20), (17, 85), (20, 12), (21, 10)) <= 2);
 }
 
 #[test]
 fn damaged_messages() {
-    check!("damaged", []);
+    assert!(check!("damaged", (11, 17), (17, 39)) <= 4);
 }
 
 #[test]
 fn nothing_but_noise() {
-    check!("nothing", []);
+    assert_eq!(check!("nothing", (11, 12), (17, 24)), 0);
 }
