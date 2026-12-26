@@ -1,0 +1,30 @@
+# Many days of artificial traffic in a few hours, while other programs come and go, fall asleep, and send rubbish.
+# By hand:  gh workflow run long.yml --ref BRANCH
+name: Long run
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [long]
+
+permissions:
+  contents: read
+
+jobs:
+  long:
+    name: ${{ matrix.aircraft }} aircraft, ${{ matrix.days }} days
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { aircraft: 60, days: 0.2 }
+          - { aircraft: 60, days: 14 }
+          - { aircraft: 600, days: 3 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build
+        run: cargo build --release --locked --bin glint --example traffic
+      - name: Run
+        run: python3 .github/soak.py target/release/glint target/release/examples/traffic ${{ matrix.days }} ${{ matrix.aircraft }} | tee -a "$GITHUB_STEP_SUMMARY"; exit "${PIPESTATUS[0]}"
