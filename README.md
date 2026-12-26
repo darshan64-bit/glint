@@ -106,7 +106,8 @@ with the same names of fields as in readsb. The programs above work without its 
 | | Glint | readsb |
 |---|---:|---:|
 | Memory | 4.6 MB | 7.6 MB |
-| Computing time | 12 to 13 % of one core of a Raspberry Pi 3 | 11 to 13 % |
+| Computing time at night, share of one core of a Raspberry Pi 3 | 12 % | 11 to 13 % |
+| The same in the morning, with more aircraft and noise | 11 to 16 % | not measured |
 
 **With artificial signals**, of which it is known what was sent, Glint reads messages that are 2.5 dB weaker:
 

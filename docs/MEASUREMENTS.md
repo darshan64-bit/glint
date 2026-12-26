@@ -71,7 +71,8 @@ other, because only one can use the stick:
 
 | | Glint | readsb |
 |---|---:|---:|
-| Computing time, share of one core | 11.9 % (20 minutes) | 11.3 to 12.6 % |
+| Computing time at night, share of one core | 11.9 % (20 minutes) | 11.3 to 12.6 % |
+| The same in the morning, with up to nine aircraft and stronger noise | 11 to 16 % | not measured |
 | Memory | 1.0 MB, and 3.6 MB for `rtl_sdr` | 7.1 MB, and 0.5 MB swapped out |
 
 Glint gets its samples from the program `rtl_sdr`, which takes about 3 of the 11.9 %. During the 20 minutes no
