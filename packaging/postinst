@@ -21,6 +21,8 @@ fi
 # Not in a container, or while an image for a card is made.
 [ -d /run/systemd/system ] || exit 0
 systemctl daemon-reload
+# If the stick was plugged in before its driver was installed, it gets the right permissions now.
+udevadm control --reload 2>/dev/null && udevadm trigger --subsystem-match=usb --attr-match=idVendor=0bda 2>/dev/null || true
 if [ -n "$2" ]; then
     systemctl try-restart glint.service || true
 elif systemctl cat readsb.service >/dev/null 2>&1 || systemctl cat dump1090-fa.service >/dev/null 2>&1; then
