@@ -365,8 +365,11 @@ fn receive(mut radio: Radio, config: &Config, station: &mut Station) -> io::Resu
     let mut demodulator = Demodulator::new(config.demodulator.clone());
     let mut first = true;
     loop {
-        let Some(block) = radio.next(Radio::PATIENCE)? else {
-            return Err(io::Error::new(ErrorKind::TimedOut, "the radio does not send any samples"));
+        let Some(block) = radio.block()? else {
+            // Nothing comes from the radio at the moment. The other programs stay connected meanwhile.
+            station.supervisor.tell("WATCHDOG=1");
+            station.work(demodulator.counts(), demodulator.clock(), None)?;
+            continue;
         };
         if block.lost + block.dropped > 0 {
             demodulator.skip(block.lost + block.dropped, &mut |frame| station.take(frame));

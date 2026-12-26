@@ -7,7 +7,7 @@ use glint::cpr::Place;
 use glint::dsp::SAMPLE_RATE;
 use glint::output::{self, BeastReader};
 use glint::synth::{frames, Filter, Receiver, Transmission};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -22,9 +22,7 @@ const OLD_AIRCRAFT: u32 = 0x3C_4DD2;
 
 /// What the radio hears in one second.
 fn second() -> Vec<u8> {
-    let mut receiver = Receiver::new(Filter::Steep, 3.0, 4);
-    let amplitude = receiver.amplitude(18.0);
-    let messages = [
+    record(&[
         frames::squitter(17, 5, AIRLINER, frames::airborne(PLACE, 12_000, false)),
         frames::squitter(17, 5, AIRLINER, frames::callsign("GLT42")),
         frames::squitter(17, 5, AIRLINER, frames::velocity(300, 400, 1280)),
@@ -33,9 +31,15 @@ fn second() -> Vec<u8> {
         frames::all_call(OLD_AIRCRAFT),
         frames::altitude_reply(OLD_AIRCRAFT, 8_000),
         frames::all_call(OLD_AIRCRAFT),
-    ];
+    ])
+}
+
+/// One second with these messages.
+fn record(messages: &[Vec<u8>]) -> Vec<u8> {
+    let mut receiver = Receiver::new(Filter::Steep, 3.0, 4);
+    let amplitude = receiver.amplitude(18.0);
     // Every 100 ms.
-    let transmissions: Vec<_> = (0..).zip(messages).map(|(index, frame)| Transmission { frame, start: 240_000.0 * f64::from(index) + 10_000.0, amplitude, ..Transmission::default() }).collect();
+    let transmissions: Vec<_> = (0..).zip(messages.iter().cloned()).map(|(index, frame)| Transmission { frame, start: 240_000.0 * f64::from(index) + 10_000.0, amplitude, ..Transmission::default() }).collect();
     receiver.record(&transmissions, SAMPLE_RATE as usize)
 }
 
@@ -191,29 +195,67 @@ fn a_recording_leaves_files() {
     wait_for(&folder.join("stats.json"), &["\"samples_processed\":2400000", "\"global_ok\":1"]);
 }
 
-/// The samples of a stick come from the program `rtl_sdr`. Here it is replaced by one that sends a recording.
-#[test]
-fn a_stick_at_this_computer() {
+/// The samples of a stick come from the program `rtl_sdr`. This replaces it by a script, which runs in the folder, and
+/// starts Glint. What it says goes to the file `log`.
+fn with_driver(folder: &Path, script: &str, arguments: &[&str]) -> Program {
     use std::os::unix::fs::PermissionsExt;
-    let folder = folder("stick");
-    std::fs::create_dir_all(&folder).expect("a folder");
-    let (program, recording, arguments) = (folder.join("rtl_sdr"), folder.join("recording"), folder.join("arguments"));
-    std::fs::write(&recording, second()).expect("a file");
-    let script = format!("#!/bin/sh\necho \"$@\" > '{}'\necho 'Tuner gain set to 40.20 dB.' >&2\nwhile cat '{}'; do sleep 0.5; done\n", arguments.display(), recording.display());
-    std::fs::write(&program, script).expect("a file");
+    let program = folder.join("rtl_sdr");
+    std::fs::write(&program, format!("#!/bin/sh\ncd '{}'\n{script}", folder.display())).expect("a file");
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("it can be started");
-    let path = format!("{}:{}", folder.display(), std::env::var("PATH").expect("a path"));
     let child = Command::new(env!("CARGO_BIN_EXE_glint"))
-        .args(["--device-type", "rtlsdr", "--device", "00000001", "--gain", "40", "--ppm", "-3", "--write-json"])
-        .arg(&folder)
-        .env("PATH", path)
+        .args(["--device-type", "rtlsdr", "--write-json"])
+        .arg(folder)
+        .args(arguments)
+        .env("PATH", format!("{}:{}", folder.display(), std::env::var("PATH").expect("a path")))
         .stdout(Stdio::null())
+        .stderr(std::fs::File::create(folder.join("log")).expect("a file"))
         .spawn()
         .expect("the program starts");
-    let _program = Program(child);
+    Program(child)
+}
+
+#[test]
+fn a_stick_at_this_computer() {
+    let folder = folder("stick");
+    std::fs::create_dir_all(&folder).expect("a folder");
+    std::fs::write(folder.join("recording"), second()).expect("a file");
+    let script = "echo \"$@\" > arguments\necho 'Tuner gain set to 40.20 dB.' >&2\nwhile cat recording; do sleep 0.5; done\n";
+    let _program = with_driver(&folder, script, &["--device", "00000001", "--gain", "40", "--ppm", "-3"]);
     wait_for(&folder.join("aircraft.json"), &["\"flight\":\"GLT42   \"", "\"squawk\":\"4321\""]);
     wait_for(&folder.join("stats.json"), &["\"gain_db\":40.2"]);
-    assert_eq!(std::fs::read_to_string(arguments).expect("a file"), "-d 00000001 -g 40.2 -p -3 -f 1090000000 -s 2400000 -b 131072 -\n");
+    assert_eq!(std::fs::read_to_string(folder.join("arguments")).expect("a file"), "-d 00000001 -g 40.2 -p -3 -f 1090000000 -s 2400000 -b 131072 -\n");
+}
+
+/// The stick is unplugged for a moment, and later its driver hangs. The other programs stay connected all the time, and
+/// nothing is forgotten.
+#[test]
+fn the_radio_comes_back() {
+    const SCRIPT: &str = "
+echo >> starts
+case $(wc -l < starts) in
+1) cat recording; echo 'The stick is gone.' >&2;;
+2) echo 'No stick.' >&2;;
+3) cat recording; echo 'It hangs.' >&2; exec sleep 60;;
+*) while cat later; do sleep 0.5; done;;
+esac
+";
+    let folder = folder("back");
+    std::fs::create_dir_all(&folder).expect("a folder");
+    std::fs::write(folder.join("recording"), second()).expect("a file");
+    std::fs::write(folder.join("later"), record(&[frames::squitter(17, 5, AIRLINER, frames::callsign("GLT43"))])).expect("a file");
+    let [port] = free_ports();
+    let _program = with_driver(&folder, SCRIPT, &["--gain", "40", "--net-sbs-port", &port.to_string()]);
+    let client = connect(port);
+    let log = folder.join("log");
+    wait_for(&log, &["the radio has stopped, starting it again. Its driver says: The stick is gone.\n", "the radio works again after "]);
+    let text = wait_for(&log, &["the radio has stopped, starting it again. Its driver says: It hangs.\n"]);
+    assert!(!text.contains("No stick"), "{text}");
+    // This comes over the same connection as everything before.
+    let mut lines = BufReader::new(client).lines();
+    assert!(lines.by_ref().map(|line| line.expect("a line")).any(|line| line.contains("GLT42")));
+    assert!(lines.map(|line| line.expect("a line")).any(|line| line.contains("GLT43")));
+    wait_for(&folder.join("aircraft.json"), &["\"flight\":\"GLT43   \"", "\"squawk\":\"4321\""]);
+    assert_eq!(std::fs::read_to_string(log).expect("a file").matches("the radio works again after ").count(), 2);
 }
 
 #[test]

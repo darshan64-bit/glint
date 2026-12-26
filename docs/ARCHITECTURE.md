@@ -30,6 +30,11 @@
 `config.rs` reads the options, `main.rs` connects everything, `magnetic.rs` turns magnetic into true headings, and
 `synth.rs` creates signals for tests.
 
+The radio thread also looks after the driver. If `rtl_sdr` ends, because the stick was unplugged for a moment, or
+if it sends nothing for ten seconds, it is started again, up to a minute long. The main thread goes on meanwhile:
+the other programs stay connected, and the aircraft stay known. The time that has passed is counted as lost
+samples, so that the clock is right again with the first new sample.
+
 ## Reading a message (`dsp.rs`)
 
 A message is a row of pulses, half a microsecond long each: four for the start, then one for each of 56 or 112
@@ -99,7 +104,7 @@ An aircraft is forgotten five minutes after its last message.
 
 ## Tests
 
-`cargo test` runs about 120 tests in a few seconds. Among them: published messages for the formats; every possible
+`cargo test` runs about 120 tests in half a minute. Among them: published messages for the formats; every possible
 error of one, two and three bits; messages at every position between two samples, with a carrier off frequency,
 overdriven, in gusts of noise and at the edge of the noise; pure noise, in which nothing may be found; positions
 around the poles and the date line; and a whole station, with an artificial radio on one side and clients on the

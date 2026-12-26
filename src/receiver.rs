@@ -10,15 +10,18 @@
 //! A thread of its own takes the samples and puts them into blocks of memory. So there is time to spare when the
 //! computer is busy with something else for a moment. And it watches the clock: if samples get lost on the way, the
 //! time of arrival of all later messages would be wrong. Multilateration needs it to be right.
+//!
+//! If the driver ends or hangs, it is started again. The rest of Glint goes on meanwhile: other programs stay
+//! connected, and the aircraft stay known. This gives up only after a minute without any samples.
 
 use crate::dsp::SAMPLE_RATE;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -63,14 +66,37 @@ struct State {
     gain: AtomicUsize,
     /// The one that the driver says it has set, in hundredths of a decibel. `i32::MIN` if it is not known.
     decibels: AtomicI32,
-    /// The number of the driver's process, or 0.
-    process: AtomicU32,
+    running: Mutex<Running>,
     /// Computing time of the thread in nanoseconds.
     computing: AtomicU64,
     /// How far the clock of the stick is off, in hundredths of a millionth. `i64::MIN` if it is not known yet.
     off: AtomicI64,
     /// Why there are no more samples.
     reason: Mutex<String>,
+}
+
+/// The process of the driver. The thread takes its samples, and the program ends it if there are none.
+#[derive(Debug, Default)]
+struct Running {
+    program: Option<Arc<Mutex<Child>>>,
+    /// Computing time in milliseconds of those before it.
+    ended: f64,
+}
+
+impl Running {
+    /// Computing time in milliseconds of all of them.
+    fn computing(&self) -> f64 {
+        self.ended + self.program.as_ref().and_then(|program| Driver::computing(lock(program).id())).unwrap_or(0.0)
+    }
+
+    /// The process is about to end, and its computing time will be gone with it.
+    fn end(&mut self) {
+        *self = Self { program: None, ended: self.computing() };
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Blocks of memory for samples. Those that were used last are used again first: they are still in the cache of the
@@ -112,15 +138,15 @@ impl State {
             memory: Mutex::default(),
             gain: AtomicUsize::new(gain),
             decibels: AtomicI32::new(i32::MIN),
-            process: AtomicU32::new(0),
+            running: Mutex::default(),
             computing: AtomicU64::new(0),
             off: AtomicI64::new(i64::MIN),
             reason: Mutex::default(),
         }
     }
 
-    fn memory(&self) -> std::sync::MutexGuard<'_, Memory> {
-        self.memory.lock().unwrap_or_else(PoisonError::into_inner)
+    fn memory(&self) -> MutexGuard<'_, Memory> {
+        lock(&self.memory)
     }
 }
 
@@ -133,14 +159,21 @@ pub struct Radio {
     state: Arc<State>,
     gains: Gains,
     automatic: Option<AutomaticGain>,
+    /// So many times in a row there was no block.
+    silence: u32,
 }
 
 /// Samples in a block: 27 ms.
 const SAMPLES: usize = 1 << 16;
 
 impl Radio {
-    /// Without any samples for so long, something is broken.
-    pub const PATIENCE: Duration = Duration::from_secs(5);
+    /// How long to wait for samples before the caller gets time for something else.
+    const TURN: Duration = Duration::from_secs(1);
+    /// After so many turns without samples, the driver hangs. Turns are counted, not seconds: if the whole computer
+    /// stands still for a while, it is not the driver's fault.
+    const PATIENCE: u32 = 10;
+    /// After so many, a new driver has not helped either.
+    const HOPE: u32 = 90;
 
     /// Starts to receive.
     pub fn start(settings: &Settings) -> io::Result<Self> {
@@ -160,7 +193,7 @@ impl Radio {
                 let mut server = TcpStream::connect((host.as_str(), *port)).map_err(failed)?;
                 // It begins with four letters, the kind of tuner and the number of its gains.
                 let mut greeting = [0; 12];
-                server.set_read_timeout(Some(Self::PATIENCE))?;
+                server.set_read_timeout(Some(Self::TURN * Self::PATIENCE))?;
                 server.read_exact(&mut greeting).map_err(|_| io::Error::other("the radio does not answer"))?;
                 if !greeting.starts_with(b"RTL0") {
                     return Err(io::Error::new(ErrorKind::InvalidData, "this is no server for RTL-SDR sticks"));
@@ -184,7 +217,7 @@ impl Radio {
         let (sender, blocks) = sync_channel(Memory::MOST);
         let told = Arc::clone(&state);
         thread::Builder::new().name("radio".to_owned()).stack_size(64 * 1024).spawn(move || take_samples(source, &sender, &told))?;
-        Ok(Self { server, blocks, state, gains, automatic: settings.gain.is_none().then(AutomaticGain::default) })
+        Ok(Self { server, blocks, state, gains, automatic: settings.gain.is_none().then(AutomaticGain::default), silence: 0 })
     }
 
     fn command(&mut self, command: Order, value: u32) -> io::Result<()> {
@@ -194,15 +227,29 @@ impl Radio {
         server.write_all(&bytes).map_err(|error| io::Error::other(format!("the radio does not take commands: {error}")))
     }
 
-    /// The next block of samples. An error if the radio does not send any more, `None` if there is none yet.
-    pub fn next(&mut self, patience: Duration) -> io::Result<Option<Block>> {
-        match self.blocks.recv_timeout(patience) {
-            Ok(block) => Ok(Some(block)),
-            Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => {
-                let reason = self.state.reason.lock().unwrap_or_else(PoisonError::into_inner);
-                Err(io::Error::other(format!("the radio has stopped. {reason}")))
+    /// The next block of samples. `None` if there is none yet: then the caller has time for something else before it
+    /// asks again. An error if there will not be any more.
+    pub fn block(&mut self) -> io::Result<Option<Block>> {
+        match self.blocks.recv_timeout(Self::TURN) {
+            Ok(block) => {
+                self.silence = 0;
+                Ok(Some(block))
             }
+            Err(RecvTimeoutError::Timeout) => {
+                self.silence += 1;
+                let most = if self.server.is_some() { Self::PATIENCE } else { Self::HOPE };
+                if self.silence >= most {
+                    return Err(io::Error::new(ErrorKind::TimedOut, "the radio does not send any samples"));
+                }
+                if self.silence % Self::PATIENCE == 0 {
+                    // The thread notices that the driver has ended, and starts a new one.
+                    if let Some(program) = &lock(&self.state.running).program {
+                        let _ = lock(program).kill();
+                    }
+                }
+                Ok(None)
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(io::Error::other(format!("the radio has stopped. {}", lock(&self.state.reason)))),
         }
     }
 
@@ -225,8 +272,7 @@ impl Radio {
     /// Computing time in milliseconds that was needed since the start to get the samples, by the driver and by the
     /// thread that takes them.
     pub fn computing(&self) -> f64 {
-        let process = self.state.process.load(Ordering::Relaxed);
-        self.state.computing.load(Ordering::Relaxed) as f64 / 1e6 + Driver::computing(process).unwrap_or(0.0)
+        self.state.computing.load(Ordering::Relaxed) as f64 / 1e6 + lock(&self.state.running).computing()
     }
 
     /// Looks for a better gain, if that is left to Glint. This wants to know every ten seconds what was heard.
@@ -455,28 +501,23 @@ impl Source {
 
     /// Sets another gain, if that is wanted. This takes about a second in which nothing is received: the driver takes
     /// its settings only when it starts. Returns whether that was the case.
-    fn adjust(&mut self, gain: usize, state: &Arc<State>) -> io::Result<bool> {
-        let Self::Stick(driver, settings) = self else { return Ok(false) };
-        if gain == driver.gain {
-            return Ok(false);
+    fn adjust(&mut self, state: &Arc<State>) -> io::Result<bool> {
+        match self {
+            Self::Stick(driver, settings) if driver.gain != state.gain.load(Ordering::Relaxed) => driver.renew(settings, state).map(|()| true),
+            _ => Ok(false),
         }
-        driver.stop();
-        *driver = Driver::start(settings, gain, state)?;
-        Ok(true)
     }
 }
 
 /// Takes the samples until there are no more.
 fn take_samples(mut source: Source, blocks: &SyncSender<Block>, state: &Arc<State>) {
-    let result = pass_on(&mut source, blocks, state);
-    let reason = match (result, &mut source) {
-        // The program has ended.
-        (Ok(()), _) => return,
-        (Err(_), Source::Stick(driver, _)) if driver.samples.is_some() => driver.last_words(),
-        (Err(error), _) => error.to_string(),
-    };
+    // Without an error, the program has ended.
+    let Err(error) = pass_on(&mut source, blocks, state) else { return };
     // The other end of the channel notices that this one is gone, and looks here why.
-    *state.reason.lock().unwrap_or_else(PoisonError::into_inner) = reason;
+    *lock(&state.reason) = match &mut source {
+        Source::Stick(driver, _) if driver.samples.is_some() => driver.last_words(),
+        _ => error.to_string(),
+    };
 }
 
 fn pass_on(source: &mut Source, blocks: &SyncSender<Block>, state: &Arc<State>) -> io::Result<()> {
@@ -484,13 +525,32 @@ fn pass_on(source: &mut Source, blocks: &SyncSender<Block>, state: &Arc<State>) 
     let mut watch = Watch::new();
     let mut spare = Vec::new();
     let (mut lost, mut dropped, mut count, mut resumed) = (0, 0, 0u32, false);
+    // When the last samples came, and whether the driver has failed since then.
+    let (mut last, mut failed) = (None::<Instant>, false);
     loop {
         // If there is no memory left, the samples have to be thrown away. But they are counted.
         let mut block = state.memory().take();
         if block.is_none() {
             spare.resize(2 * SAMPLES, 0);
         }
-        source.read(block.as_mut().unwrap_or(&mut spare))?;
+        if let Err(error) = source.read(block.as_mut().unwrap_or(&mut spare)) {
+            block.into_iter().for_each(|samples| state.memory().give_back(samples));
+            // It has worked until now. So perhaps the stick was only unplugged for a moment.
+            let (Source::Stick(driver, settings), true) = (&mut *source, last.is_some_and(|last| last.elapsed() < Driver::HOPE)) else {
+                return Err(error);
+            };
+            if !std::mem::replace(&mut failed, true) {
+                eprintln!("the radio has stopped, starting it again. {}", driver.last_words());
+            }
+            thread::sleep(Duration::from_secs(1));
+            driver.renew(settings, state)?;
+            resumed = true;
+            continue;
+        }
+        if std::mem::take(&mut failed) {
+            eprintln!("the radio works again after {:.0} s", last.map_or(0.0, |last| last.elapsed().as_secs_f64()));
+        }
+        last = Some(Instant::now());
         let now = start.elapsed().as_secs_f64();
         if std::mem::take(&mut resumed) {
             lost += watch.resumed(SAMPLES as u64, now);
@@ -512,7 +572,7 @@ fn pass_on(source: &mut Source, blocks: &SyncSender<Block>, state: &Arc<State>) 
                 state.off.store((off * 100.0) as i64, Ordering::Relaxed);
             }
         }
-        resumed = source.adjust(state.gain.load(Ordering::Relaxed), state)?;
+        resumed = source.adjust(state)?;
     }
 }
 
@@ -524,7 +584,7 @@ pub fn computing_time(whose: &str) -> Option<u64> {
 /// The program that talks to the stick, and writes the samples into a pipe.
 #[derive(Debug)]
 struct Driver {
-    program: Child,
+    program: Arc<Mutex<Child>>,
     /// The other end of the pipe. The program ends when this is closed.
     samples: Option<ChildStdout>,
     /// Listens to what the program says, and gives back its last words.
@@ -534,6 +594,9 @@ struct Driver {
 }
 
 impl Driver {
+    /// If it does not work any more, there are new attempts for so long.
+    const HOPE: Duration = Duration::from_secs(60);
+
     fn start(settings: &Settings, gain: usize, state: &Arc<State>) -> io::Result<Self> {
         let Device::Stick(stick) = &settings.device else { return Err(ErrorKind::Unsupported.into()) };
         // 0 would leave the gain to the stick, which does not know what to listen to.
@@ -545,15 +608,24 @@ impl Driver {
         // The size of its buffers is that of a block. It has 15 of them: 0.4 s, in 2 MB of memory.
         arguments.extend(["-f", "1090000000", "-s", "2400000", "-b", "131072", "-"].map(str::to_owned));
         let driver = Self::run("rtl_sdr", &arguments, gain, state)?;
-        state.process.store(driver.program.id(), Ordering::Relaxed);
+        lock(&state.running).program = Some(Arc::clone(&driver.program));
         Ok(driver)
+    }
+
+    /// Ends the program and starts it again, with the gain that is wanted now.
+    fn renew(&mut self, settings: &Settings, state: &Arc<State>) -> io::Result<()> {
+        lock(&state.running).end();
+        self.stop();
+        *self = Self::start(settings, state.gain.load(Ordering::Relaxed), state)?;
+        Ok(())
     }
 
     /// Switches on the power for an amplifier at the antenna. It stays on until the stick is unplugged.
     fn supply_power(settings: &Settings, state: &Arc<State>) -> io::Result<()> {
         let Device::Stick(stick) = &settings.device else { return Ok(()) };
         let mut tool = Self::run("rtl_biast", &["-d", stick, "-b", "1"].map(str::to_owned), 0, state)?;
-        if tool.program.wait()?.success() { Ok(()) } else { Err(io::Error::other(tool.last_words())) }
+        let result = lock(&tool.program).wait()?;
+        if result.success() { Ok(()) } else { Err(io::Error::other(tool.last_words())) }
     }
 
     fn run(program: &str, arguments: &[String], gain: usize, state: &Arc<State>) -> io::Result<Self> {
@@ -562,8 +634,9 @@ impl Driver {
             kind => io::Error::new(kind, format!("cannot start the program {program}: {error}")),
         };
         let mut program = Command::new(program).args(arguments).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(missing)?;
-        let mut driver = Self { samples: program.stdout.take(), listener: None, program, gain };
-        if let Some(output) = driver.program.stderr.take() {
+        let (samples, output) = (program.stdout.take(), program.stderr.take());
+        let mut driver = Self { program: Arc::new(Mutex::new(program)), samples, listener: None, gain };
+        if let Some(output) = output {
             let state = Arc::clone(state);
             driver.listener = Some(thread::Builder::new().name("driver".to_owned()).stack_size(64 * 1024).spawn(move || listen(output, &state.decibels))?);
         }
@@ -583,13 +656,14 @@ impl Driver {
         // It ends as soon as it finds out that nobody reads any more.
         drop(self.samples.take());
         for _ in 0..60 {
-            if let Ok(Some(_)) = self.program.try_wait() {
+            if let Ok(Some(_)) = lock(&self.program).try_wait() {
                 return;
             }
             thread::sleep(Duration::from_millis(50));
         }
-        let _ = self.program.kill();
-        let _ = self.program.wait();
+        let mut program = lock(&self.program);
+        let _ = program.kill();
+        let _ = program.wait();
     }
 
     /// The last things that the program has said before it ended, usually why it does not work.
@@ -655,13 +729,22 @@ mod tests {
         Settings { device: Device::Server("127.0.0.1".to_owned(), port), gain, off: -2, bias_tee: false }
     }
 
+    /// The next block, however long it takes.
+    fn next(radio: &mut Radio) -> io::Result<Block> {
+        loop {
+            if let Some(block) = radio.block()? {
+                return Ok(block);
+            }
+        }
+    }
+
     #[test]
     fn samples_arrive_in_order_and_settings_get_there() {
         let (port, server) = server(40);
         let mut radio = Radio::start(&settings(port, Some(43.0))).unwrap();
         assert_eq!(radio.gain(), Some(43.4));
         let mut received = 0;
-        while let Ok(Some(block)) = radio.next(Duration::from_secs(5)) {
+        while let Ok(block) = next(&mut radio) {
             // If this computer is busy, some may be dropped. Then it is known how many.
             received += (block.dropped / SAMPLES as u64) as usize;
             assert!(block.samples.iter().all(|&sample| usize::from(sample) == received), "{received}");
@@ -669,7 +752,7 @@ mod tests {
             radio.done(block);
         }
         assert!(received > 30, "{received}");
-        assert!(radio.next(Duration::from_secs(5)).unwrap_err().to_string().starts_with("the radio has stopped"));
+        assert!(next(&mut radio).unwrap_err().to_string().starts_with("the radio has stopped"));
         // A fixed gain stays.
         radio.adjust(&Heard::default()).unwrap();
         drop(radio);
@@ -777,10 +860,10 @@ mod tests {
         let mut samples = vec![1; 2 * SAMPLES];
         driver.samples.as_mut().unwrap().read_exact(&mut samples).unwrap();
         assert!(samples.iter().all(|&sample| sample == 0));
-        assert!(Driver::computing(driver.program.id()).is_some());
+        assert!(Driver::computing(lock(&driver.program).id()).is_some());
         let start = Instant::now();
         driver.stop();
-        assert!(start.elapsed() < Duration::from_secs(2) && driver.program.try_wait().unwrap().is_some());
+        assert!(start.elapsed() < Duration::from_secs(2) && lock(&driver.program).try_wait().unwrap().is_some());
         // One that ends by itself, and why.
         assert_eq!(shell("echo; echo No supported devices found. >&2; exit 1", &state).last_words(), "Its driver says: No supported devices found.");
         let error = Driver::run("a-program-that-does-not-exist", &[], 0, &state).unwrap_err().to_string();
@@ -788,18 +871,32 @@ mod tests {
     }
 
     #[test]
-    fn it_is_known_why_there_are_no_more_samples() {
+    fn it_is_known_why_there_are_no_samples() {
         let (settings, state) = (Settings { device: Device::Stick("0".to_owned()), gain: Some(2.7), off: 0, bias_tee: false }, Arc::new(State::new(3)));
-        let driver = shell("echo Tuner gain set to 2.60 dB. >&2; head -c 262144 /dev/zero; for line in 1 2 3 4 5 6; do echo $line >&2; done", &state);
+        let driver = shell("echo Tuner gain set to 2.60 dB. >&2; for line in 1 2 3 4 5 6; do echo $line >&2; done", &state);
         let mut radio = Radio::receive(None, Source::Stick(driver, settings.clone()), state, Gains::USUAL, &settings).unwrap();
-        for _ in 0..2 {
-            let block = radio.next(Duration::from_secs(5)).unwrap().expect("a block");
-            assert_eq!((block.samples.len(), block.lost, block.dropped), (2 * SAMPLES, 0, 0));
-            radio.done(block);
-        }
-        assert_eq!(radio.next(Duration::from_secs(5)).unwrap_err().to_string(), "the radio has stopped. Its driver says: 1. 2. 3. 4. 5. 6");
+        assert_eq!(next(&mut radio).unwrap_err().to_string(), "the radio has stopped. Its driver says: 1. 2. 3. 4. 5. 6");
         // The driver knows better than the table.
         assert_eq!(radio.gain(), Some(2.6));
+    }
+
+    /// Every new driver begins at 0 again, but the sum must never get smaller.
+    #[test]
+    fn computing_time_adds_up() {
+        let state = Arc::new(State::new(3));
+        let mut before = 0.0;
+        for _ in 0..2 {
+            let mut driver = shell("i=0; while [ $i -lt 200000 ]; do i=$((i + 1)); done; exec cat /dev/zero", &state);
+            lock(&state.running).program = Some(Arc::clone(&driver.program));
+            // It has done its work when the first sample arrives.
+            driver.samples.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+            let now = lock(&state.running).computing();
+            assert!(now > before, "{now} after {before}");
+            lock(&state.running).end();
+            driver.stop();
+            before = lock(&state.running).computing();
+            assert!(before >= now, "{before} after {now}");
+        }
     }
 
     /// While the gain is changed, nothing is received.
