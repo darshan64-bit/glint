@@ -88,10 +88,11 @@ def look(name):
 with open(recording, "wb") as file:
     subprocess.run([traffic, f"seconds={60 * MINUTES}", f"aircraft={aircraft:.0f}"], stdout=file, check=True)
 assert os.path.getsize(recording) == 60 * MINUTES * RATE
+log = open(os.path.join(folder, "log"), "w+", encoding="utf-8")
 program = subprocess.Popen(
     [glint, "--iq-file", "-", "--lat", "51.5", "--lon", "-0.12", "--net-bo-port", str(BEAST), "--net-ro-port", str(RAW), "--net-sbs-port", str(SBS),
      "--net-bi-port", str(INPUT), "--write-json", folder, "--quiet"],
-    stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    stdin=subprocess.PIPE, stderr=log)
 began = time.monotonic()
 feeder = threading.Thread(target=feed, args=(program.stdin, round(days * 24 * 60 / MINUTES)), daemon=True)
 feeder.start()
@@ -100,8 +101,12 @@ for index, (name, visit) in enumerate([("visitors", visitor)] * 3 + [("sleepers"
 
 # One look for every hour of samples: time, messages, aircraft, memory.
 looks = []
+moved = (0, began)
 while program.poll() is None:
     time.sleep(0.05)
+    if time.monotonic() > moved[1] + 60:
+        print(f"PROBLEM: it stands still since {moved[0] / 3600:.2f} hours of samples", flush=True)
+        program.kill()
     try:
         total, listed = look("stats.json")["total"], look("aircraft.json")
     except (FileNotFoundError, json.JSONDecodeError):
@@ -109,17 +114,20 @@ while program.poll() is None:
         assert not looks, "a file was gone or not complete"
         continue
     hour = (total["end"] - total["start"]) / 3600
+    if hour * 3600 != moved[0]:
+        moved = (hour * 3600, time.monotonic())
     if hour >= len(looks) + 1:
         try:
             looks.append((hour, sum(total["local"]["accepted"]), len(listed["aircraft"]), memory(program)))
         except (AttributeError, FileNotFoundError, TypeError):
             break
-        if len(looks) % 24 == 0:
-            print(f"day {len(looks) // 24}: {looks[-1]}, {(time.monotonic() - began) / 60:.0f} minutes, {visits}", file=sys.stderr, flush=True)
+        if len(looks) % 24 == 0 or len(looks) < 4:
+            print(f"{len(looks)} hours: {looks[-1]}, {(time.monotonic() - began) / 60:.0f} minutes, {visits}", file=sys.stderr, flush=True)
 over.set()
 feeder.join()
 spent = time.monotonic() - began
-problems = [] if program.returncode == 0 else [f"Glint ended with {program.returncode}: {program.stderr.read().decode(errors='replace')[-2000:]}"]
+log.seek(0)
+problems = [] if program.returncode == 0 else [f"Glint ended with {program.returncode}: {log.read()[-2000:]}"]
 if len(looks) < days * 24 - 2:
     problems.append(f"only {len(looks)} hours were seen")
 if len(looks) >= 4:
