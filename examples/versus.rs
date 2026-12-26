@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: 2026 darshan64-bit
 // SPDX-License-Identifier: MIT
 
-//! Compares Glint with an installed readsb: on synthetic signals, where it is known what was sent, or
-//! on a recording.
+//! Compares Glint with an installed readsb, or with another version of Glint: on synthetic signals, where it
+//! is known what was sent, or on a recording.
 //!
 //!     cargo run --release --example versus -- [name=value ...]
 //!
 //! readsb=/usr/bin/readsb   the program to compare with; readsb= (empty) for Glint alone
-//! options=--aggressive     more options for readsb, separated by commas
+//! other=PROGRAM            another version of Glint, in place of readsb
+//! options=--aggressive     more options for the other one, separated by commas
 //! threshold=, fix=         settings of Glint
 //! file=FILE                a recording of any length: 2.4 million samples per second, 8 bits, as rtl_sdr
 //!                          writes it
@@ -137,7 +138,7 @@ fn decode(mut recording: impl Read, config: &Config, readsb: Option<Command>) ->
 }
 
 /// Compares two lists of frames from the same recording.
-fn compare(ours: &[Line], theirs: &[Line], list: bool) {
+fn compare(ours: &[Line], theirs: &[Line], opponent: &str, list: bool) {
     let mut places: HashMap<&str, Vec<usize>> = HashMap::new();
     ours.iter().enumerate().for_each(|(place, line)| places.entry(&line.frame).or_default().push(place));
     let same = |line: &Line| places.get(line.frame.as_str()).into_iter().flatten().copied();
@@ -164,9 +165,9 @@ fn compare(ours: &[Line], theirs: &[Line], list: bool) {
         }
     }
     let only_ours: Vec<&Line> = ours.iter().enumerate().filter(|(place, _)| !matched.contains(place)).map(|(_, line)| line).collect();
-    println!("both {}, only Glint {}, only readsb {}", matched.len(), only_ours.len(), only_theirs.len());
-    println!("the clock of readsb is {ahead} ticks of 83 ns ahead; times of Glint after that, in ticks: {late:?}");
-    for (name, lines) in [("Glint", ours), ("readsb", theirs)] {
+    println!("both {}, only Glint {}, only {opponent} {}", matched.len(), only_ours.len(), only_theirs.len());
+    println!("the clock of {opponent} is {ahead} ticks of 83 ns ahead; times of Glint after that, in ticks: {late:?}");
+    for (name, lines) in [("Glint", ours), (opponent, theirs)] {
         let mut formats: BTreeMap<u32, usize> = BTreeMap::new();
         lines.iter().for_each(|line| *formats.entry(format(&line.frame)).or_default() += 1);
         println!("frames by downlink format, {name}: {formats:?}");
@@ -178,11 +179,11 @@ fn compare(ours: &[Line], theirs: &[Line], list: bool) {
         step[0] += 1;
         step[1] += usize::from(matched.contains(&place));
     }
-    println!("pulses above the noise: frames of Glint, and how many of them readsb has as well");
+    println!("pulses above the noise: frames of Glint, and how many of them {opponent} has as well");
     for (level, [all, both]) in strengths.iter().rev() {
         println!("{level:>4} dB{} {all:>7} {both:>7} {:>4.0} %", if *level == 20 { " and more" } else { "         " }, 100.0 * *both as f64 / *all as f64);
     }
-    for (name, lines) in [("Glint", only_ours), ("readsb", only_theirs)] {
+    for (name, lines) in [("Glint", only_ours), (opponent, only_theirs)] {
         for Line { time, frame, .. } in lines.iter().filter(|_| list) {
             println!("only {name}: @{time:012X}{frame};");
         }
@@ -211,11 +212,14 @@ fn main() {
     }
     let setting = |name: &str, default: &str| settings.get(name).cloned().unwrap_or(default.to_owned());
     let number = |name: &str, default: &str| setting(name, default).parse::<f64>().expect("a number");
-    let program = setting("readsb", "/usr/bin/readsb");
+    let other = setting("other", "");
+    let program = if other.is_empty() { setting("readsb", "/usr/bin/readsb") } else { other.clone() };
+    let opponent = if other.is_empty() { "readsb" } else { "the other" };
     let options: Vec<String> = setting("options", "").split(',').filter(|option| !option.is_empty()).map(str::to_owned).collect();
     let readsb = || {
         let mut command = Command::new(&program);
-        command.args(["--device-type", "ifile", "--ifile", "-", "--iformat", "UC8", "--no-interactive", "--raw", "--mlat"]).args(&options);
+        let usual: &[&str] = if other.is_empty() { &["--device-type", "ifile", "--ifile", "-", "--iformat", "UC8", "--no-interactive", "--raw", "--mlat"] } else { &["--iq-file", "-", "--time"] };
+        command.args(usual).args(&options);
         (!program.is_empty()).then_some(command)
     };
     let config = Config { threshold: number("threshold", "1.5") as f32, repair: number("fix", "3") as usize };
@@ -225,8 +229,8 @@ fn main() {
         let (ours, repaired, theirs) = decode(recording, &config, readsb());
         println!("Glint: {} frames, {repaired} of them repaired", ours.len());
         if !program.is_empty() {
-            println!("readsb: {} frames", theirs.len());
-            compare(&ours, &theirs, number("list", "0") > 0.0);
+            println!("{opponent}: {} frames", theirs.len());
+            compare(&ours, &theirs, opponent, number("list", "0") > 0.0);
         }
         return;
     }
@@ -234,7 +238,7 @@ fn main() {
     let filter = if setting("filter", "steep") == "mean" { Filter::Mean } else { Filter::Steep };
     let frames = number("frames", "1000") as usize;
     let (offset, drift, steady, busy) = (number("offset", "150000"), number("drift", "0"), number("steady", "1") > 0.0, number("busy", "0"));
-    println!("{:>5} | {:^35} | {:^35}", "", "Glint: received, repaired, invented", "readsb: received, invented");
+    println!("{:>5} | {:^35} | {:^35}", "", "Glint: received, repaired, invented", format!("{opponent}: received, invented"));
     println!("{:>5} | {:>6} {:>6} {:>6} {:>6} {:>5} | {:>6} {:>6} {:>6} {:>6}", "dB", "DF 17", "DF 11", "parity", "rep.", "inv.", "DF 17", "DF 11", "parity", "inv.");
     let mut totals = [[0usize; 3]; 2];
     for level in setting("levels", "5,6,7,8,9,10,11,12,14,16").split(',').map(|level| level.parse::<f64>().expect("a level")) {
@@ -309,7 +313,7 @@ fn main() {
             println!();
             continue;
         }
-        let (theirs, invented) = judge("readsb", theirs);
+        let (theirs, invented) = judge(opponent, theirs);
         let [a, b, c] = percent(theirs);
         println!("{a:>6.1} {b:>6.1} {c:>6.1} {invented:>6}");
         for kind in 0..3 {
@@ -319,7 +323,7 @@ fn main() {
     }
     if !program.is_empty() {
         for (kind, name) in KINDS.iter().enumerate() {
-            println!("{name}: Glint {}, readsb {}", totals[0][kind], totals[1][kind]);
+            println!("{name}: Glint {}, {opponent} {}", totals[0][kind], totals[1][kind]);
         }
     }
 }
