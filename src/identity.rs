@@ -16,6 +16,7 @@
 use crate::crc::{self, Parity};
 use crate::dsp::{Evidence, Frame, CLOCK_RATE};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 /// How sure it is that an aircraft with this address is there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -30,6 +31,30 @@ pub enum Standing {
     Verified,
 }
 
+/// A table in which something is stored for every address.
+pub type Table<T> = HashMap<u32, T, BuildHasherDefault<Spread>>;
+
+/// Spreads addresses over a table. What the standard library does for that takes much longer, to protect large tables
+/// from values that are chosen on purpose to fall into the same place. These tables stay small whatever comes in.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Spread(u64);
+
+impl Hasher for Spread {
+    fn write_u32(&mut self, value: u32) {
+        // The golden ratio. Its product changes most in the upper bits, the place in the table depends on the lower ones.
+        let product = (self.0 ^ u64::from(value)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = product ^ product >> 32;
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&byte| self.write_u32(u32::from(byte)));
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Entry {
     /// Frames that prove the address.
@@ -41,7 +66,7 @@ struct Entry {
 /// The addresses heard lately, and the radars that ask them.
 #[derive(Debug)]
 pub struct Addresses {
-    known: HashMap<u32, Entry>,
+    known: Table<Entry>,
     /// Those of aircraft that have been proved, in ascending order. Some may already be forgotten.
     proved: Vec<u32>,
     /// Replies of known aircraft to the radar with each code. Here every reply counts as a proof.
@@ -53,7 +78,7 @@ pub struct Addresses {
 
 impl Default for Addresses {
     fn default() -> Self {
-        Self { known: HashMap::new(), proved: Vec::new(), radars: [Entry::default(); 128], codes: Vec::new(), tidied: 0 }
+        Self { known: Table::default(), proved: Vec::new(), radars: [Entry::default(); 128], codes: Vec::new(), tidied: 0 }
     }
 }
 

@@ -225,8 +225,11 @@ pub fn repair(residual: u32, doubts: &[f32], right: &[u32], most: usize) -> Opti
     let mut worst = [(f32::INFINITY, 0); DOUBTFUL];
     for (bit, &doubt) in doubts.iter().enumerate() {
         if doubt < worst[count - 1].0 {
-            let place = worst[..count].partition_point(|other| other.0 <= doubt);
-            worst.copy_within(place..count - 1, place + 1);
+            let mut place = count - 1;
+            while place > 0 && worst[place - 1].0 > doubt {
+                worst[place] = worst[place - 1];
+                place -= 1;
+            }
             worst[place] = (doubt, bit);
         }
     }
@@ -237,8 +240,10 @@ pub fn repair(residual: u32, doubts: &[f32], right: &[u32], most: usize) -> Opti
     let trace = &trace[..worst.len()];
 
     // Nearly all residuals are sorted out by their last six bits.
-    let filter = right.iter().fold(0_u64, |filter, value| filter | 1 << (value & 63));
-    let is_right = |residual: u32| filter >> (residual & 63) & 1 == 1 && right.binary_search(&residual).is_ok();
+    let filter = |values: &[u32]| values.iter().fold(0_u64, |filter, value| filter | 1 << (value & 63));
+    let passes = |filter: u64, residual: u32| filter >> (residual & 63) & 1 == 1;
+    let right_ones = filter(right);
+    let is_right = |residual: u32| passes(right_ones, residual) && right.binary_search(&residual).is_ok();
     let mut best = Repair { bits: [0; MOST_REPAIRED], count: 0, doubt: f32::INFINITY };
     let mut consider = |places: &[usize]| {
         let doubt = places.iter().map(|&place| worst[place].0).sum();
@@ -247,17 +252,25 @@ pub fn repair(residual: u32, doubts: &[f32], right: &[u32], most: usize) -> Opti
             best.bits.iter_mut().zip(places).for_each(|(bit, &place)| *bit = worst[place].1 as u8);
         }
     };
+    // If only one residual is right, which means more sets than otherwise, only a few traces can lead there.
+    let single = if let [right] = right { Some((right, filter(trace))) } else { None };
     for (a, one) in trace.iter().enumerate() {
         let residual = residual ^ one;
         if is_right(residual) {
             consider(&[a]);
         }
-        for (b, two) in trace.iter().enumerate().skip(a + 1).take(if most >= 2 { DOUBTFUL } else { 0 }) {
+        if most < 2 {
+            continue;
+        }
+        for (b, two) in trace.iter().enumerate().skip(a + 1) {
             let residual = residual ^ two;
             if is_right(residual) {
                 consider(&[a, b]);
             }
-            for (c, three) in trace.iter().enumerate().skip(b + 1).take(if most >= 3 { DOUBTFUL } else { 0 }) {
+            if most < 3 || single.is_some_and(|(right, traces)| !passes(traces, residual ^ right)) {
+                continue;
+            }
+            for (c, three) in trace.iter().enumerate().skip(b + 1) {
                 if is_right(residual ^ three) {
                     consider(&[a, b, c]);
                 }

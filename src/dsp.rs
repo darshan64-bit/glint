@@ -41,6 +41,7 @@
 //!    an aircraft that is known.
 
 use crate::crc::{self, Length, Parity, LONG_BITS, MOST_REPAIRED};
+use std::f32::consts::FRAC_PI_2;
 
 /// Samples per second this module works with.
 pub const SAMPLE_RATE: u32 = 2_400_000;
@@ -430,31 +431,58 @@ fn next_bit(sample: usize, phase: usize) -> (usize, usize) {
     if phase + 2 < SAMPLE { (sample + 2, phase + 2) } else { (sample + 3, phase + 2 - SAMPLE) }
 }
 
-/// How much of the energy in the samples of a frame its pulses explain, however strong they are: 1 if there
-/// is nothing else, about 0.7 in noise, because in every bit there is one half that is stronger.
-///
-/// This is the square of the correlation between the magnitudes and what the pulses should look like.
-fn explained(samples: &[u16], tick: usize, bytes: &[u8; LONG_BITS / 8], bits: usize) -> f32 {
-    let single = |sample: usize, phase: usize| {
+/// The pulses of a frame, added up bit by bit.
+#[derive(Clone, Copy)]
+struct Pulses {
+    tick: usize,
+    bits: usize,
+    /// The magnitudes, each times the ticks that are covered in it.
+    sum: u32,
+    /// The squares of these ticks.
+    covered: u32,
+    /// The last bit.
+    before: usize,
+}
+
+impl Pulses {
+    /// Those of the preamble that starts at `tick`.
+    fn of_preamble(samples: &[u16], tick: usize) -> Self {
+        let sum = PREAMBLE_PULSES.iter().map(|begin| Self::single(samples, (tick + begin) / SAMPLE, (tick + begin) % SAMPLE)).sum();
+        Self { tick, bits: 0, sum, covered: covered_by_preamble(tick), before: 1 }
+    }
+
+    /// A pulse that starts at this phase of a sample.
+    #[inline(always)]
+    fn single(samples: &[u16], sample: usize, phase: usize) -> u32 {
         let [first, second] = pulse(phase);
         first as u32 * u32::from(samples[sample]) + second as u32 * u32::from(samples[sample + 1])
-    };
-    let mut sum: u32 = PREAMBLE_PULSES.iter().map(|begin| single((tick + begin) / SAMPLE, (tick + begin) % SAMPLE)).sum();
-    let mut covered = covered_by_preamble(tick);
-    let (mut sample, mut phase) = ((tick + PREAMBLE) / SAMPLE, (tick + PREAMBLE) % SAMPLE);
-    let mut before = 1;
-    for bit in 0..bits {
-        let one = usize::from(bytes[bit / 8] >> (7 - bit % 8) & 1);
-        covered += COVERED[phase][before][one];
-        sum += match (one, phase) {
-            (1, _) => single(sample, phase),
-            (_, 4) => single(sample + 2, 0),
-            _ => single(sample + 1, phase + 1),
-        };
-        before = one;
-        (sample, phase) = next_bit(sample, phase);
     }
-    share(sum as f32, covered, energy(samples, tick, bits))
+
+    /// Adds those of the next bits, up to so many in all.
+    fn add(&mut self, samples: &[u16], bytes: &[u8; LONG_BITS / 8], bits: usize) {
+        let start = self.tick + PREAMBLE + BIT * self.bits;
+        let (mut sample, mut phase) = (start / SAMPLE, start % SAMPLE);
+        for bit in self.bits..bits {
+            let one = usize::from(bytes[bit / 8] >> (7 - bit % 8) & 1);
+            self.covered += COVERED[phase][self.before][one];
+            self.sum += match (one, phase) {
+                (1, _) => Self::single(samples, sample, phase),
+                (_, 4) => Self::single(samples, sample + 2, 0),
+                _ => Self::single(samples, sample + 1, phase + 1),
+            };
+            self.before = one;
+            (sample, phase) = next_bit(sample, phase);
+        }
+        self.bits = bits;
+    }
+
+    /// How much of the energy in the samples of a frame its pulses explain, however strong they are: 1 if there is
+    /// nothing else, about 0.7 in noise, because in every bit there is one half that is stronger.
+    ///
+    /// This is the square of the correlation between the magnitudes and what the pulses should look like.
+    fn explain(&self, samples: &[u16]) -> f32 {
+        share(self.sum as f32, self.covered, energy(samples, self.tick, self.bits))
+    }
 }
 
 /// The part of the energy that is explained by pulses which cover so many squared ticks. `sum` adds up the
@@ -480,7 +508,8 @@ fn power(samples: &[u16], pulses: impl Iterator<Item = usize>, noise: f32) -> f3
     // best (least squares) is this.
     let (mut sum, mut share) = (0.0, 0.0);
     covered(pulses, |sample, ticks| {
-        let covered = (ticks as f32 / SAMPLE as f32).powi(2);
+        // The squares of 0/5, 1/5 and so on.
+        let covered = [0.0, 0.04, 0.16, 0.36, 0.64, 1.0][ticks];
         sum += covered * (f32::from(samples[sample]).powi(2) - noise);
         share += covered * covered;
     });
@@ -741,13 +770,14 @@ impl NoiseAlong {
         }
         let scale = 1.0 / (lowest * ((2 * Self::REACH + 1) as f32 + Self::WHOLE));
         self.occur = 0;
-        for (index, kind) in self.kinds[..length].iter_mut().enumerate() {
-            let noise = (sums[index + 2 * Self::REACH + 1] - sums[index] + Self::WHOLE * mean) * scale;
+        for ((kind, from), to) in self.kinds[..length].iter_mut().zip(&sums).zip(&sums[2 * Self::REACH + 1..]) {
+            let noise = (to - from + Self::WHOLE * mean) * scale;
             // The exponent of a floating point number and the first bit behind it are twice the logarithm to base 2,
             // more or less.
             let steps = (noise.max(1.0).to_bits() >> 22) - (1.0_f32.to_bits() >> 22);
-            *kind = steps.min(Self::KINDS as u32 - 1) as u8;
-            self.occur |= 1 << *kind;
+            let steps = steps.min(Self::KINDS as u32 - 1);
+            *kind = steps as u8;
+            self.occur |= 1 << steps;
         }
         (amplitude * SAMPLE as f32).powi(2)
     }
@@ -787,9 +817,24 @@ impl Point {
         Self { i: (2.0 * f32::from(i) - 255.0) * UNIT, q: (2.0 * f32::from(q) - 255.0) * UNIT }
     }
 
+    /// The direction of an angle, accurate to 0.0001. The functions of the standard library are far more exact, but a
+    /// carrier needs dozens of these.
     fn direction(angle: f32) -> Self {
-        let (q, i) = angle.sin_cos();
-        Self { i, q }
+        // Adding this to a number leaves no room for anything behind the point.
+        const WHOLE: f32 = 12_582_912.0;
+        let turns = angle / FRAC_PI_2;
+        let quarters = (turns + WHOLE) - WHOLE;
+        // What is left is an eighth of a turn at most, to either side. The first parts of the series will do.
+        let rest = (turns - quarters) * FRAC_PI_2;
+        let square = rest * rest;
+        let sin = rest * (1.0 - square * (1.0 / 6.0 - square / 120.0));
+        let cos = 1.0 - square * (0.5 - square * (1.0 / 24.0 - square / 720.0));
+        match quarters as i32 & 3 {
+            0 => Self { i: cos, q: sin },
+            1 => Self { i: -sin, q: cos },
+            2 => Self { i: -cos, q: -sin },
+            _ => Self { i: sin, q: -cos },
+        }
     }
 
     fn times(self, factor: f32) -> Self {
@@ -871,8 +916,25 @@ impl Carrier {
         // 1. From the first to the second sample of every pulse. The middles of the two parts of a pulse
         // are 3 ticks apart, the middles of the two samples 5. What counts depends on the filter of the
         // receiver, so take 4.
-        let begins = || pulses(phase, bytes, bits);
-        let inside = begins().fold(Point::default(), |turn, start| turn.plus(point(start / SAMPLE + 1).turned_back(point(start / SAMPLE)))).angle();
+        // The sample and the phase in which each pulse begins, and how many half bits after the first one.
+        let mut places = [(0, 0, 0); PREAMBLE_PULSES.len() + LONG_BITS];
+        for (place, begin) in places.iter_mut().zip(PREAMBLE_PULSES) {
+            *place = ((phase + begin) / SAMPLE, (phase + begin) % SAMPLE, begin / PULSE);
+        }
+        let mut next = ((phase + PREAMBLE) / SAMPLE, (phase + PREAMBLE) % SAMPLE);
+        for (bit, place) in places[PREAMBLE_PULSES.len()..][..bits].iter_mut().enumerate() {
+            let (half, (sample, phase)) = (PREAMBLE / PULSE + 2 * bit, next);
+            *place = if bytes[bit / 8] >> (7 - bit % 8) & 1 == 1 {
+                (sample, phase, half)
+            } else if phase + 1 < SAMPLE {
+                (sample + 1, phase + 1, half + 1)
+            } else {
+                (sample + 2, 0, half + 1)
+            };
+            next = next_bit(sample, phase);
+        }
+        let places = &places[..PREAMBLE_PULSES.len() + bits];
+        let inside = places.iter().fold(Point::default(), |turn, &(sample, ..)| turn.plus(point(sample + 1).turned_back(point(sample)))).angle();
         let mut angle = inside / 4.0;
 
         // 2. From pulse to pulse, which are 1, 2 or 3 half bits apart. For that, both samples of a pulse
@@ -886,10 +948,10 @@ impl Carrier {
         let mut sums = [(0, Point::default()); PREAMBLE_PULSES.len() + LONG_BITS];
         let mut turn = Point::default();
         let mut last = (0, Point::default());
-        for (sum, start) in sums.iter_mut().zip(begins()) {
-            let [first, second] = to_middle[start % SAMPLE];
-            let both = point(start / SAMPLE).turned(first).plus(point(start / SAMPLE + 1).turned(second));
-            *sum = ((start - phase) / PULSE, both);
+        for (sum, &(sample, phase, half)) in sums.iter_mut().zip(places) {
+            let [first, second] = to_middle[phase];
+            let both = point(sample).turned(first).plus(point(sample + 1).turned(second));
+            *sum = (half, both);
             if sum.0 - last.0 <= 3 {
                 turn = turn.plus(both.turned_back(last.1).turned(back[sum.0 - last.0]));
             }
@@ -942,12 +1004,18 @@ impl Carrier {
         }
 
         // The amplitude that fits all samples best, as in `power`.
-        let (mut sum, mut share) = (0.0, 0.0);
-        covered(pulses(phase, bytes, bits), |sample, ticks| {
-            sum += ticks as f32 * self.straight[sample];
-            share += (ticks * ticks) as f32;
-        });
-        (sum / share * SAMPLE as f32).max(0.0).powi(2)
+        let (mut sum, mut squares, mut last) = (0.0, 0, (0, 0));
+        for &(sample, phase, _) in places {
+            let [first, second] = pulse(phase);
+            sum += first as f32 * self.straight[sample] + second as f32 * self.straight[sample + 1];
+            squares += first * first + second * second;
+            if sample == last.0 {
+                // Two pulses in a row may share a sample: (x + y)² is 2xy more than x² + y².
+                squares += 2 * first * last.1;
+            }
+            last = (sample + 1, second);
+        }
+        (sum / squares as f32 * SAMPLE as f32).max(0.0).powi(2)
     }
 
     /// Turns the first sample back by `start` and each following one by `step` more, four at a time.
@@ -1172,6 +1240,8 @@ struct Matcher {
 
 /// The same sample of every row.
 type Column = [u16; Matcher::ROWS];
+/// All rows, from the first sample in which their first bit starts.
+type Rows = [Column; Matcher::REACH];
 
 impl Matcher {
     /// Bits in a row, samples in a row, and rows.
@@ -1199,8 +1269,9 @@ impl Matcher {
 
     /// The functions for each phase in which the data can start. Everything that depends on it is known when the
     /// program is built.
-    const SUM: [fn(&[Column; Self::REACH]) -> u32; SAMPLE] = [Self::sum::<0>, Self::sum::<1>, Self::sum::<2>, Self::sum::<3>, Self::sum::<4>];
-    const COVERED: [fn(&[Column; Self::REACH]) -> u32; SAMPLE] = [Self::covered::<0>, Self::covered::<1>, Self::covered::<2>, Self::covered::<3>, Self::covered::<4>];
+    const SUM: [fn(&Rows) -> u32; SAMPLE] = [Self::sum::<0>, Self::sum::<1>, Self::sum::<2>, Self::sum::<3>, Self::sum::<4>];
+    const COVERED: [fn(&Rows) -> u32; SAMPLE] = [Self::covered::<0>, Self::covered::<1>, Self::covered::<2>, Self::covered::<3>, Self::covered::<4>];
+    const ONES: [fn(&Rows) -> [Column; Self::ROW_BITS]; SAMPLE] = [Self::ones::<0>, Self::ones::<1>, Self::ones::<2>, Self::ones::<3>, Self::ones::<4>];
     /// The ticks that a pulse covers in three samples in a row, if it starts so many ticks after the beginning of the
     /// first one: `[phase][sample][tick]`.
     const PULSES: [[[u16; Self::TICKS]; 4]; SAMPLE] = {
@@ -1242,7 +1313,7 @@ impl Matcher {
 
     /// For all rows, how strong a pulse would be that starts at `TICK`.
     #[inline(always)]
-    fn pulses(columns: &[Column; Self::REACH], tick: usize) -> Column {
+    fn pulses(columns: &Rows, tick: usize) -> Column {
         let [first, second] = pulse(tick % SAMPLE).map(|ticks| ticks as u16);
         let (here, next) = (&columns[tick / SAMPLE], &columns[tick / SAMPLE + 1]);
         std::array::from_fn(|row| first * here[row] + second * next[row])
@@ -1250,7 +1321,7 @@ impl Matcher {
 
     /// The sum of the pulses if the data starts in this phase of the first sample: in every bit, the stronger half is
     /// taken for the pulse.
-    fn sum<const PHASE: usize>(columns: &[Column; Self::REACH]) -> u32 {
+    fn sum<const PHASE: usize>(columns: &Rows) -> u32 {
         let mut sums = [0; Self::ROWS];
         for bit in 0..Self::ROW_BITS {
             let (one, zero) = (Self::pulses(columns, PHASE + BIT * bit), Self::pulses(columns, PHASE + BIT * bit + PULSE));
@@ -1263,7 +1334,7 @@ impl Matcher {
 
     /// For each bit of a row, whether it is a 1 in each of the rows, in the same way.
     #[inline(always)]
-    fn ones<const PHASE: usize>(columns: &[Column; Self::REACH]) -> [Column; Self::ROW_BITS] {
+    fn ones<const PHASE: usize>(columns: &Rows) -> [Column; Self::ROW_BITS] {
         std::array::from_fn(|bit| {
             let (one, zero) = (Self::pulses(columns, PHASE + BIT * bit), Self::pulses(columns, PHASE + BIT * bit + PULSE));
             std::array::from_fn(|row| u16::from(one[row] > zero[row]))
@@ -1271,7 +1342,7 @@ impl Matcher {
     }
 
     /// The squares of the ticks that these pulses cover in the samples, added up.
-    fn covered<const PHASE: usize>(columns: &[Column; Self::REACH]) -> u32 {
+    fn covered<const PHASE: usize>(columns: &Rows) -> u32 {
         let ones = Self::ones::<PHASE>(columns);
         // The last bit of a row comes before the first one of the next. Before the first one of all there is silence.
         let last = ones[Self::ROW_BITS - 1];
@@ -1305,7 +1376,7 @@ impl Matcher {
                 }
             }
         }
-        let part = |start: usize| -> &[Column; Self::REACH] { self.columns[start / SAMPLE..][..Self::REACH].try_into().expect("enough columns") };
+        let part = |start: usize| -> &Rows { self.columns[start / SAMPLE..][..Self::REACH].try_into().expect("enough columns") };
         let phase = (first + PREAMBLE) % SAMPLE;
         let sum = |tick: usize| u32::from(sums[tick]) + Self::SUM[(phase + tick) % SAMPLE](part(phase + tick));
         // The sum changes little from tick to tick. So every second one shows where the best one is.
@@ -1322,14 +1393,13 @@ impl Matcher {
 
     /// The first bits of a frame whose data starts at this tick of the first row.
     fn bits(&self, start: usize) -> [u8; LONG_BITS / 8] {
+        let part = self.columns[start / SAMPLE..][..Self::REACH].try_into().expect("enough columns");
         let mut bytes = [0; LONG_BITS / 8];
-        for bit in 0..Self::BITS {
-            let (row, tick) = (bit / Self::ROW_BITS, start + BIT * (bit % Self::ROW_BITS));
-            let strength = |tick: usize| {
-                let [first, second] = pulse(tick % SAMPLE).map(|ticks| ticks as u16);
-                first * self.columns[tick / SAMPLE][row] + second * self.columns[tick / SAMPLE + 1][row]
-            };
-            bytes[bit / 8] |= u8::from(strength(tick) > strength(tick + PULSE)) << (7 - bit % 8);
+        for (first, ones) in Self::ONES[start % SAMPLE](part).iter().enumerate() {
+            for (row, &one) in ones.iter().enumerate() {
+                let bit = Self::ROW_BITS * row + first;
+                bytes[bit / 8] |= (one as u8) << (7 - bit % 8);
+            }
         }
         bytes
     }
@@ -1566,7 +1636,9 @@ impl Demodulator {
         let unsure = length.is_none();
         let bytes = reading.bytes(short, Reading::end(score, tick, short));
         let mut length = length.unwrap_or_else(|| Length::of_format(crc::format(&bytes)));
-        if explained(samples, tick, &bytes, short) < EXPLAINED[1] {
+        let mut pulses = Pulses::of_preamble(samples, tick);
+        pulses.add(samples, &bytes, short);
+        if pulses.explain(samples) < EXPLAINED[1] {
             return Outcome::Spoiled(length.bits());
         }
         if length == Length::Long {
@@ -1584,7 +1656,13 @@ impl Demodulator {
             return Outcome::Nothing;
         }
         let mut end = Reading::end(score, tick, bits);
-        if explained(samples, tick, &reading.bytes(bits, end), bits) < EXPLAINED[2] {
+        let whole = reading.bytes(bits, end);
+        if whole[..short / 8] != bytes[..short / 8] {
+            // What follows can change the last bits before it.
+            pulses = Pulses::of_preamble(samples, tick);
+        }
+        pulses.add(samples, &whole, bits);
+        if pulses.explain(samples) < EXPLAINED[2] {
             return Outcome::Spoiled(bits);
         }
 
@@ -1594,7 +1672,7 @@ impl Demodulator {
         let count = range.len() as f32;
         let full = FULL_SCALE * FULL_SCALE;
         let mut frame = Frame {
-            bytes: reading.bytes(bits, end),
+            bytes: whole,
             length,
             tick: (self.position * SAMPLE as u64 + tick as u64).saturating_sub((HEAD * SAMPLE) as u64),
             signal: range.map(power).sum::<f32>() / count / full,
@@ -2312,6 +2390,13 @@ mod tests {
         }
     }
 
+    fn explained(samples: &[u16], tick: usize, bytes: &[u8; LONG_BITS / 8], bits: usize) -> f32 {
+        let mut pulses = Pulses::of_preamble(samples, tick);
+        pulses.add(samples, bytes, bits / 2);
+        pulses.add(samples, bytes, bits);
+        pulses.explain(samples)
+    }
+
     /// What [`explained`] does, sample by sample.
     fn explained_slowly(samples: &[u16], tick: usize, bytes: &[u8; LONG_BITS / 8], bits: usize) -> f32 {
         let (mut fit, mut share) = (0.0, 0.0);
@@ -2462,7 +2547,7 @@ mod tests {
         measure("locate, a frame", 1.0, "each", &mut || { let _ = black_box(matcher.locate(&samples, 20, noise).map(|found| found.0)); });
         measure("locate, only noise", 1.0, "each", &mut || { let _ = black_box(matcher.locate(&samples, 700, noise).map(|found| found.0)); });
         measure("- the columns", 1.0, "each", &mut || black_box(&mut matcher).take_in(black_box(samples[700..][..Matcher::SAMPLES].try_into().unwrap())));
-        let part: &[Column; Matcher::REACH] = matcher.columns[..Matcher::REACH].try_into().unwrap();
+        let part: &Rows = matcher.columns[..Matcher::REACH].try_into().unwrap();
         measure("- the sums", 1.0, "each", &mut || { for tick in 0..Matcher::TICKS { black_box(Matcher::SUM[tick % SAMPLE](black_box(part))); } });
         measure("- the squares of ticks", 1.0, "each", &mut || { let _ = black_box(Matcher::COVERED[black_box(3)](black_box(part))); });
         measure("- the bits", 1.0, "each", &mut || { let _ = black_box(matcher.bits(black_box(3))); });
@@ -2487,6 +2572,15 @@ mod tests {
         let known: Vec<u32> = (0..50).map(|index| 0x40_0000 + 0x1234 * index).collect();
         measure("the same with 50 aircraft", 1.0, "each", &mut || { let _ = black_box(crc::repair(black_box(0x123456), &doubts, &known, 3)); });
         measure("parity", 1.0, "each", &mut || { let _ = black_box(crc::check(black_box(&bytes))); });
+    }
+
+    #[test]
+    fn directions_are_right() {
+        for step in -40_000..=40_000 {
+            let angle = step as f32 * 0.0123;
+            let (point, (q, i)) = (Point::direction(angle), f64::from(angle).sin_cos());
+            assert!((f64::from(point.i) - i).abs() < 1e-4 && (f64::from(point.q) - q).abs() < 1e-4, "{angle}: {point:?}");
+        }
     }
 
     #[test]

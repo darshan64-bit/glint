@@ -15,11 +15,11 @@
 use crate::cpr::Place;
 use crate::crc::{self, Parity};
 use crate::dsp::{Evidence, Frame, CLOCK_RATE};
-use crate::identity::{Addresses, Standing};
+use crate::identity::{Addresses, Standing, Table};
 use crate::magnetic;
 use crate::modes::{self, Callsign, Heading, Register, Report, Source};
 use crate::position::{Fix, Locator, Observation, Station, Verdict};
-use std::collections::hash_map::{Entry, HashMap};
+use std::collections::hash_map::Entry;
 
 const SECOND: u64 = CLOCK_RATE as u64;
 
@@ -535,7 +535,7 @@ pub struct Message {
 #[derive(Debug, Default)]
 pub struct Tracker {
     addresses: Addresses,
-    aircraft: HashMap<u32, Aircraft>,
+    aircraft: Table<Aircraft>,
     station: Station,
     /// What has happened. Whoever wants to know what happens from now on replaces it.
     pub counts: Counts,
