@@ -20,7 +20,7 @@ use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -53,7 +53,9 @@ pub struct Settings {
 pub struct Block {
     /// I and Q in turns, one byte each.
     pub samples: Vec<u8>,
-    /// So many samples are missing right before these, because the stick or the driver has lost them.
+    /// So many samples are missing right before these, because the driver had to be started again.
+    pub silent: u64,
+    /// The same, but because the stick or the driver has lost them.
     pub lost: u64,
     /// The same, but because this program was too slow.
     pub dropped: u64,
@@ -68,8 +70,8 @@ struct State {
     /// The one that the driver says it has set, in hundredths of a decibel. `i32::MIN` if it is not known.
     decibels: AtomicI32,
     running: Mutex<Running>,
-    /// Computing time of the thread in nanoseconds.
-    computing: AtomicU64,
+    /// The folder of the thread below `/proc`, where Linux tells its computing time.
+    thread: Mutex<String>,
     /// How far the clock of the stick is off, in hundredths of a millionth. `i64::MIN` if it is not known yet.
     off: AtomicI64,
     /// Why there are no more samples.
@@ -142,7 +144,7 @@ impl State {
             gain: AtomicUsize::new(gain),
             decibels: AtomicI32::new(i32::MIN),
             running: Mutex::default(),
-            computing: AtomicU64::new(0),
+            thread: Mutex::default(),
             off: AtomicI64::new(i64::MIN),
             reason: Mutex::default(),
         }
@@ -187,9 +189,6 @@ impl Radio {
                     ErrorKind::Other => io::Error::other(format!("the radio does not start. {error}")),
                     _ => error,
                 };
-                if settings.bias_tee {
-                    Driver::supply_power(stick, &state).map_err(failed)?;
-                }
                 let (driver, gains) = Driver::start(stick, settings, &state).map_err(failed)?;
                 Self::receive(None, Source::Stick(driver, settings.clone()), state, gains, settings)
             }
@@ -205,6 +204,9 @@ impl Radio {
                 radio.command(Order::DigitalGain, 0)?;
                 radio.command(Order::ManualGain, 1)?;
                 radio.command(Order::GainByNumber, gain as u32)?;
+                if settings.bias_tee {
+                    radio.command(Order::Power, 1)?;
+                }
                 Ok(radio)
             }
         }
@@ -267,7 +269,7 @@ impl Radio {
     /// Computing time in milliseconds that was needed since the start to get the samples, by the driver and by the
     /// thread that takes them.
     pub fn computing(&self) -> f64 {
-        self.state.computing.load(Ordering::Relaxed) as f64 / 1e6 + lock(&self.state.running).computing()
+        computing_time(&lock(&self.state.thread)).unwrap_or(0) as f64 / 1e6 + lock(&self.state.running).computing()
     }
 
     /// Looks for a better gain, if that is left to Glint. This wants to know every second what was heard.
@@ -294,6 +296,8 @@ enum Order {
     Correction = 0x05,
     DigitalGain = 0x08,
     GainByNumber = 0x0D,
+    /// Power for an amplifier at the antenna.
+    Power = 0x0E,
 }
 
 impl Order {
@@ -526,8 +530,11 @@ impl Source {
     }
 }
 
-/// Takes the samples until there are no more.
+/// Takes the samples until there are no more. This thread must never be late. So it does nothing else, above all nothing
+/// that is needed only now and then: when memory is short, Linux throws such parts of a program out, and reads them from
+/// the card again when they are needed. That can take seconds.
 fn take_samples(mut source: Source, blocks: &SyncSender<Block>, state: &Arc<State>) {
+    *lock(&state.thread) = std::fs::read_link("/proc/thread-self").map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default();
     // Without an error, the program has ended.
     let Err(error) = pass_on(&mut source, blocks, state) else { return };
     // The other end of the channel notices that this one is gone, and looks here why.
@@ -538,7 +545,7 @@ fn pass_on(source: &mut Source, blocks: &SyncSender<Block>, state: &Arc<State>) 
     let start = Instant::now();
     let mut watch = Watch::new();
     let mut spare = Vec::new();
-    let (mut lost, mut dropped, mut count, mut resumed) = (0, 0, 0u32, false);
+    let (mut silent, mut lost, mut dropped, mut resumed) = (0, 0, 0, false);
     // When the last samples came, and whether the driver has failed since then.
     let (mut last, mut failed) = (None::<Instant>, false);
     loop {
@@ -569,24 +576,20 @@ fn pass_on(source: &mut Source, blocks: &SyncSender<Block>, state: &Arc<State>) 
         last = Some(Instant::now());
         let now = start.elapsed().as_secs_f64();
         if std::mem::take(&mut resumed) {
-            lost += watch.resumed(SAMPLES as u64, now);
+            silent += watch.resumed(SAMPLES as u64, now);
         }
         lost += watch.arrived(SAMPLES as u64, now);
         match block {
             Some(samples) => {
-                if blocks.send(Block { samples, lost, dropped }).is_err() {
+                if blocks.send(Block { samples, silent, lost, dropped }).is_err() {
                     return Ok(());
                 }
-                (lost, dropped) = (0, 0);
+                (silent, lost, dropped) = (0, 0, 0);
             }
             None => dropped += SAMPLES as u64,
         }
-        count += 1;
-        if count % 64 == 0 {
-            state.computing.store(computing_time("thread-self").unwrap_or(0), Ordering::Relaxed);
-            if let Some(off) = watch.off {
-                state.off.store((off * 100.0) as i64, Ordering::Relaxed);
-            }
+        if let Some(off) = watch.off {
+            state.off.store((off * 100.0) as i64, Ordering::Relaxed);
         }
         if let Source::Stick(driver, _) = source {
             driver.adjust(state.gain.load(Ordering::Relaxed));
@@ -638,6 +641,9 @@ impl Driver {
 
     /// Starts it with the gain that is wanted now. Also returns the gains that the stick offers.
     fn start(stick: &str, settings: &Settings, state: &Arc<State>) -> io::Result<(Self, Gains)> {
+        if settings.bias_tee {
+            Self::supply_power(stick, state)?;
+        }
         let wanted = state.gain.load(Ordering::Relaxed);
         // 0 would leave the gain to the stick, which does not know what to listen to.
         let decibels = Gains::USUAL.decibels(wanted).unwrap_or(AutomaticGain::FIRST).max(0.1).to_string();
@@ -700,11 +706,21 @@ impl Driver {
         }
     }
 
-    /// Switches on the power for an amplifier at the antenna. It stays on until the stick is unplugged.
+    /// Switches on the power for an amplifier at the antenna. It stays on until the stick is unplugged, so this is
+    /// done again before every start of the driver.
     fn supply_power(stick: &str, state: &Arc<State>) -> io::Result<()> {
         let mut tool = Self::run("rtl_biast", &["-d", stick, "-b", "1"], state)?;
-        let result = lock(&tool.program).wait()?;
-        if result.success() { Ok(()) } else { Err(io::Error::other(tool.last_words())) }
+        let start = Instant::now();
+        while start.elapsed() < Radio::TURN * Radio::PATIENCE {
+            // The lock is free in between, so that the program can also be ended from outside.
+            let ended = lock(&tool.program).try_wait()?;
+            match ended {
+                Some(result) if result.success() => return Ok(()),
+                Some(_) => return Err(io::Error::other(tool.last_words())),
+                None => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        Err(io::Error::other(format!("The program rtl_biast does not end. {}", tool.last_words())))
     }
 
     fn run(program: &str, arguments: &[&str], state: &Arc<State>) -> io::Result<Self> {
@@ -831,7 +847,7 @@ mod tests {
     }
 
     fn settings(port: u16, gain: Option<f32>) -> Settings {
-        Settings { device: Device::Server("127.0.0.1".to_owned(), port), gain, off: -2, bias_tee: false }
+        Settings { device: Device::Server("127.0.0.1".to_owned(), port), gain, off: -2, bias_tee: gain.is_some() }
     }
 
     /// The next block, however long it takes.
@@ -863,7 +879,7 @@ mod tests {
         drop(radio);
         let commands = server.join().unwrap();
         assert_eq!(commands[..2], [[2, 0x00, 0x24, 0x9F, 0x00], [1, 0x40, 0xF8, 0x14, 0x80]]);
-        assert_eq!(commands[2..], [[5, 0xFF, 0xFF, 0xFF, 0xFE], [8, 0, 0, 0, 0], [3, 0, 0, 0, 1], [13, 0, 0, 0, 24]]);
+        assert_eq!(commands[2..], [[5, 0xFF, 0xFF, 0xFF, 0xFE], [8, 0, 0, 0, 0], [3, 0, 0, 0, 1], [13, 0, 0, 0, 24], [14, 0, 0, 0, 1]]);
     }
 
     #[test]

@@ -370,9 +370,35 @@ fn replay(mut input: impl Read, config: &Config, throttled: bool, station: &mut 
     Ok(())
 }
 
+/// Tells when samples are missing, but not more than once a minute.
+#[derive(Debug, Default)]
+struct Losses {
+    /// Those that nobody was told about yet.
+    samples: u64,
+    told: Option<Instant>,
+}
+
+impl Losses {
+    const PAUSE: Duration = Duration::from_secs(60);
+    /// Nobody notices less than a tenth of a second.
+    const LEAST: u64 = SAMPLE_RATE as u64 / 10;
+
+    /// So many more are missing now. Returns what there is to say about it.
+    fn news(&mut self, samples: u64, now: Instant) -> Option<String> {
+        self.samples += samples;
+        if self.samples < Self::LEAST || self.told.is_some_and(|told| now - told < Self::PAUSE) {
+            return None;
+        }
+        self.told = Some(now);
+        let seconds = std::mem::take(&mut self.samples) as f64 / f64::from(SAMPLE_RATE);
+        Some(format!("{seconds:.1} s of samples are missing. Probably this computer was busy with something else"))
+    }
+}
+
 /// Receives until something breaks.
 fn receive(mut radio: Radio, config: &Config, station: &mut Station) -> io::Result<()> {
     let mut demodulator = Demodulator::new(config.demodulator.clone());
+    let mut losses = Losses::default();
     let mut first = true;
     loop {
         let Some(block) = radio.block()? else {
@@ -381,10 +407,15 @@ fn receive(mut radio: Radio, config: &Config, station: &mut Station) -> io::Resu
             station.work(demodulator.counts(), demodulator.clock(), None)?;
             continue;
         };
-        if block.lost + block.dropped > 0 {
-            demodulator.skip(block.lost + block.dropped, station);
-            station.statistics.current.lost += block.lost;
+        let missing = block.silent + block.lost + block.dropped;
+        if missing > 0 {
+            demodulator.skip(missing, station);
+            station.statistics.current.lost += block.silent + block.lost;
             station.statistics.current.dropped += block.dropped;
+        }
+        // The driver tells itself when it was off.
+        if let Some(news) = losses.news(missing - block.silent, Instant::now()) {
+            eprintln!("{news}");
         }
         demodulator.push(&block.samples, station);
         radio.done(block);
@@ -477,6 +508,15 @@ mod tests {
         assert_eq!(due, [10, 20, 30, 40, 50]);
         // After a long pause, once is enough.
         assert_eq!((95..125).filter(|&now| every.is_due(now, 10)).collect::<Vec<_>>(), [95, 100, 110, 120]);
+    }
+
+    #[test]
+    fn lost_samples_are_no_secret() {
+        let (mut losses, start) = (Losses::default(), Instant::now());
+        let news = [(0, 0), (100_000, 1), (150_000, 2), (2_400_000, 3), (0, 61), (0, 62), (0, 200)].map(|(samples, second)| losses.news(samples, start + Duration::from_secs(second)));
+        // A little is not worth a word, but it adds up. After that there is a minute of silence.
+        let told: Vec<_> = news.iter().map(|news| news.as_deref().map(|text| &text[..5])).collect();
+        assert_eq!(told, [None, None, Some("0.1 s"), None, None, Some("1.0 s"), None]);
     }
 
     #[test]

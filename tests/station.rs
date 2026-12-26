@@ -195,13 +195,18 @@ fn a_recording_leaves_files() {
     wait_for(&folder.join("stats.json"), &["\"samples_processed\":2400000", "\"global_ok\":1"]);
 }
 
-/// The samples of a stick come from the program `rtl_sdr` or `rtl_tcp`. This replaces it by a script, which runs in the
-/// folder, and starts Glint. What it says goes to the file `log`.
-fn with_driver(folder: &Path, driver: &str, script: &str, arguments: &[&str]) -> Program {
+/// Writes a script that takes the place of a program, and runs in the folder.
+fn replace(program: &str, folder: &Path, script: &str) {
     use std::os::unix::fs::PermissionsExt;
-    let program = folder.join(driver);
+    let program = folder.join(program);
     std::fs::write(&program, format!("#!/bin/sh\ncd '{}'\n{script}", folder.display())).expect("a file");
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("it can be started");
+}
+
+/// The samples of a stick come from the program `rtl_sdr` or `rtl_tcp`. This replaces it by a script, and starts Glint.
+/// What it says goes to the file `log`.
+fn with_driver(folder: &Path, driver: &str, script: &str, arguments: &[&str]) -> Program {
+    replace(driver, folder, script);
     let child = Command::new(env!("CARGO_BIN_EXE_glint"))
         .args(["--device-type", "rtlsdr", "--write-json"])
         .arg(folder)
@@ -227,12 +232,16 @@ fn a_stick_at_this_computer() {
 }
 
 /// The stick is unplugged for a moment, and later its driver hangs. The other programs stay connected all the time, and
-/// nothing is forgotten.
+/// nothing is forgotten. An amplifier at the antenna gets its power again every time.
 #[test]
 fn the_radio_comes_back() {
+    const POWER: &str = "
+echo \"power $@\" >> events
+[ $(wc -l < events) != 3 ] || { echo 'No stick for the power.' >&2; exit 1; }
+";
     const SCRIPT: &str = "
-echo >> starts
-case $(wc -l < starts) in
+echo driver >> events
+case $(grep -c driver events) in
 1) cat recording; echo 'The stick is gone.' >&2;;
 2) echo 'No stick.' >&2;;
 3) cat recording; echo 'It hangs.' >&2; exec sleep 60;;
@@ -244,7 +253,8 @@ esac
     std::fs::write(folder.join("recording"), second()).expect("a file");
     std::fs::write(folder.join("later"), record(&[frames::squitter(17, 5, AIRLINER, frames::callsign("GLT43"))])).expect("a file");
     let [port] = free_ports();
-    let _program = with_driver(&folder, "rtl_sdr", SCRIPT, &["--gain", "40", "--net-sbs-port", &port.to_string()]);
+    replace("rtl_biast", &folder, POWER);
+    let _program = with_driver(&folder, "rtl_sdr", SCRIPT, &["--gain", "40", "--enable-biastee", "--net-sbs-port", &port.to_string()]);
     let client = connect(port);
     let log = folder.join("log");
     wait_for(&log, &["the radio has stopped, starting it again. Its driver says: The stick is gone.\n", "the radio works again after "]);
@@ -256,6 +266,8 @@ esac
     assert!(lines.map(|line| line.expect("a line")).any(|line| line.contains("GLT43")));
     wait_for(&folder.join("aircraft.json"), &["\"flight\":\"GLT43   \"", "\"squawk\":\"4321\""]);
     assert_eq!(std::fs::read_to_string(log).expect("a file").matches("the radio works again after ").count(), 2);
+    let (power, driver) = ("power -d 0 -b 1\n", "driver\n");
+    assert_eq!(std::fs::read_to_string(folder.join("events")).expect("a file"), [power, driver, power, power, driver, power, driver, power, driver].concat());
 }
 
 /// Without a fixed gain, the driver is `rtl_tcp`. The script only notes down how it was started. The test itself takes

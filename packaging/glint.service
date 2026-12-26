@@ -18,8 +18,11 @@ RestartSec=10
 # Glint reports every few seconds that it is alive.
 WatchdogSec=30
 TimeoutStopSec=10
-# Samples get lost if the computer does something else first.
+# Samples get lost if the computer does something else first. When memory is short, parts of the program have to be read
+# from the card again. Then Glint is first in line there, too.
 Nice=-5
+IOSchedulingClass=realtime
+IOSchedulingPriority=4
 
 # A user that exists only while Glint runs, and that may use the stick and the network, but nothing else.
 DynamicUser=yes
