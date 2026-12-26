@@ -5,12 +5,14 @@ signals that aircraft send on 1090 MHz, and passes them on to maps, to feeders a
 
 It is made for small computers and for weak signals:
 
-* **It hears more.** From the same ten minutes of the same antenna, Glint read 6,619 messages and readsb 4,830.
+* **It hears more.** From the same antenna, in the same ten minutes, Glint read 4,126 messages and readsb 2,386.
   [How this was measured](docs/MEASUREMENTS.md)
 * **It does not make things up.** Glint repairs damaged messages, but a repaired message can never bring an
   aircraft onto your map. Only messages that arrived without a single wrong bit prove that an address exists.
-* **It is small.** It needs 1 MB of memory, or 5 MB together with the driver of the stick. The program is one file
-  of about 1 MB.
+* **It is small.** It needs 1 MB of memory, or 5 MB together with the driver of the stick. With 1,000 aircraft and
+  12 connected programs it was 6 MB. The program is one file of about 1 MB.
+* **It keeps going.** If the stick is unplugged for a moment or its driver crashes, Glint starts it again. Your maps
+  and feeders stay connected.
 * **It fits in.** The ports and files are the ones that maps, feeders and MLAT clients expect. It can take the
   place of readsb or dump1090-fa, and you can go back at any time.
 * **It is easy to check.** It is written in Rust, without `unsafe` code and without any other library.
@@ -23,8 +25,8 @@ You need an RTL-SDR stick with an antenna for 1090 MHz, and a Raspberry Pi 2 or 
 first Pi and the first Zero) or a PC, with Raspberry Pi OS, Debian or Ubuntu.
 
 ```
-wget https://github.com/darshan64-bit/glint/releases/latest/download/glint-$(dpkg --print-architecture).deb
-sudo apt install ./glint-$(dpkg --print-architecture).deb
+wget -O glint.deb https://github.com/darshan64-bit/glint/releases/latest/download/glint-$(dpkg --print-architecture).deb
+sudo apt install ./glint.deb
 ```
 
 If no other decoder is installed, Glint starts at once, and again whenever the computer starts. This shows how it
@@ -65,6 +67,11 @@ sudo systemctl start readsb
 If the other one is dump1090-fa, enter the place of your antenna as described above, and write `dump1090-fa` instead
 of `readsb` in the last line.
 
+### Upgrade
+
+Run the two commands of the installation again. Your settings stay as they are, and reception stops for about three
+seconds. `glint --version` tells which version you have. [What is new](docs/CHANGES.md)
+
 ## What works with it
 
 | Program | How | Tested |
@@ -90,28 +97,44 @@ The folder for maps contains `aircraft.json` (new every second), `receiver.json`
 with the same names of fields as in readsb. The programs above work without its other files (`.binCraft`, `.pb`,
 `outline.json`), so Glint does not write them.
 
+**Why is the folder called `/run/readsb`?** For compatibility: this is where tar1090 and other maps look for their
+files. So they work with Glint at once, and you can change to Glint and back without touching them. Only the name is
+the same. There is no code of readsb in Glint.
+
+## Which radios
+
+| Radio | How | Tried |
+|---|---|---|
+| RTL-SDR stick at this computer | `--device 0` | yes, with the tuner R820T |
+| RTL-SDR stick at another computer | `rtl_tcp` runs there, and Glint here with `--device-type rtltcp --device HOST:1234` | yes |
+| SDRplay | its program `rsp_tcp` speaks the same language as `rtl_tcp` | not yet |
+| Airspy | its own decoder `airspy_adsb` can send Beast to port 30004. Glint then serves the maps, feeders and other programs | port 30004 yes, but not with an Airspy |
+| Others | a program that writes 2.4 million samples per second, I and Q in turns, 8 bits without sign: `program \| glint --iq-file -` | with recordings |
+
+Sticks with another tuner should work too: Glint asks the stick which steps of amplification it has. If you have one
+of the radios that nobody has tried yet, please [tell us](CONTRIBUTING.md) how it went.
+
+`--enable-biastee` supplies an amplifier at the antenna with power. Glint switches it on whenever it starts the
+stick, also after it was unplugged. This is tested, but only without a real amplifier. Use it only if there is one:
+the power could damage something else.
+
 ## How good is it?
 
-**Ten minutes at one antenna** in a city, with ten aircraft in the air. Both programs got the same recording:
+**One antenna** in a city, on a Raspberry Pi 3. Both programs got the same samples:
 
 | | Glint | readsb |
 |---|---:|---:|
-| Messages | 6,619 | 4,830 |
-| Aircraft that were there | 10 | 10 |
-| Aircraft that do not exist | 0 | 21 |
-| Computing time for one minute of it | 4.4 s | 5.8 s |
+| Messages in ten minutes, in the evening | 4,126 | 2,386 |
+| Messages in four minutes, in the morning | 4,329 | 2,729 |
+| Addresses that nobody heard a second time, so probably noise | 1 | 35 |
+| Computing time for one minute | 5.5 s | 7.1 s |
+| Memory, with the driver of the stick | 5.4 MB | 7.6 MB |
 
-**In daily use** at the same station, with the stick:
+Every additional message was compared with what is known of its aircraft. None of the 3,484 contradicts it.
 
-| | Glint | readsb |
-|---|---:|---:|
-| Memory | 4.6 MB | 7.6 MB |
-| Computing time at night, share of one core of a Raspberry Pi 3 | 12 % | 11 to 13 % |
-| The same in the morning, with more aircraft and noise | 11 to 16 % | not measured |
+**With artificial signals**, of which it is known what was sent, Glint reads messages that are 2.9 dB weaker:
 
-**With artificial signals**, of which it is known what was sent, Glint reads messages that are 2.5 dB weaker:
-
-![Share of DF 17 messages received at different strengths. Glint reaches 50 % at 7.8 dB, readsb at 10.4 dB.](docs/weak-signals.svg)
+![Share of DF 17 messages received at different strengths. Glint reaches 50 % at 7.5 dB, readsb at 10.4 dB.](docs/weak-signals.svg)
 
 This is one antenna and one kind of stick. Your result will be different. [All measurements](docs/MEASUREMENTS.md)
 tells the details, the checks behind the numbers, and what they do not show.
@@ -139,13 +162,12 @@ target/release/examples/traffic seconds=600 | target/release/glint --iq-file - -
 
 ## Limits
 
-* Only RTL-SDR sticks, and only 2.4 million samples per second. Other radios can take part if their program sends
-  Beast to port 30004.
+* Only 2.4 million samples per second with 8 bits, as RTL-SDR sticks deliver them.
 * No Mode A and C, and no UAT on 978 MHz.
-* After the start Glint looks for the best amplification. Every step takes a second and a half without reception.
-  With a fixed number, for example `--gain 40`, there is no search.
-* It is brand new. So far it was tested with recordings, with artificial signals and for some hours at one station,
-  and never yet with hundreds of aircraft at a time.
+* From about 300 aircraft at a time, Glint needs more computing time than readsb: with 1,000 it is 41 % of one core
+  of a Raspberry Pi 3 instead of 22 %. It reads a fifth more messages then.
+* It is new. It was tested with recordings, with up to 1,000 artificial aircraft, and at one single station, where
+  about a dozen aircraft are in range at a time.
 * It is made for enthusiasts. Never use it to navigate or to keep aircraft apart.
 
 ## More

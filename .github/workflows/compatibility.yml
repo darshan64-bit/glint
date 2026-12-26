@@ -56,3 +56,35 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with: { name: pictures, path: pictures, retention-days: 5 }
+
+  # The real ones, installed the way their own instructions say, on a computer that is thrown away afterwards.
+  neighbours:
+    name: Beside readsb and dump1090-fa
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the package
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --locked --target x86_64-unknown-linux-musl --bin glint --example traffic
+          packaging/build.sh target/x86_64-unknown-linux-musl/release/glint amd64
+      - name: Install readsb
+        run: |
+          set -o pipefail
+          sudo apt-get update -q > /dev/null
+          # It fetches more by itself, without a second attempt if a server is busy.
+          for attempt in 1 2 3; do
+            curl -fsSL --retry 8 --retry-all-errors https://raw.githubusercontent.com/wiedehopf/adsb-scripts/master/readsb-install.sh | sudo bash 2>&1 | tail -15 && exit 0
+            sleep 20
+          done
+          exit 1
+      - name: Install dump1090-fa
+        run: |
+          sudo apt-get install -yq build-essential debhelper pkg-config libncurses-dev librtlsdr-dev lighttpd > /dev/null
+          git clone -q --depth 1 https://github.com/flightaware/dump1090
+          cd dump1090 && ./prepare-build.sh bookworm > /dev/null && cd package-bookworm
+          dpkg-buildpackage -b --no-sign -d --build-profiles=custom,rtlsdr 2>&1 | tail -3
+          sudo apt-get install -yq ../dump1090-fa_*.deb 2>&1 | tail -5
+      - name: Glint beside them
+        run: packaging/neighbours.sh dist/glint-amd64.deb target/x86_64-unknown-linux-musl/release/examples/traffic

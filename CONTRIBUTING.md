@@ -23,6 +23,7 @@ Please open an issue first if it is more than a small correction. A change can b
   that do not fit to the MIT licence of Glint. With your pull request you agree that your change is under the MIT
   licence too.
 - **It is measured.** Whoever changes how messages are read shows with `examples/versus.rs` that weak ones do not
-  get lost, that nothing is invented, and what it costs.
+  get lost, that nothing is invented, and what it costs. The recordings in `tests/recordings` never change. If your
+  change finds more in them, raise the numbers in `tests/regression.rs`, so that nobody can lose it again.
 - **It is tested.** `cargo test` and `cargo clippy --all-targets` have to pass.
 - **It stays small.** No other libraries, no `unsafe` code, and everything that grows with the traffic has a limit.

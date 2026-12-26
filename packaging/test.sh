@@ -3,11 +3,12 @@
 # SPDX-License-Identifier: MIT
 
 # Installs the package on a computer that is thrown away afterwards, and checks that everything works. A program that
-# creates artificial aircraft takes the place of the stick.   packaging/test.sh PACKAGE TRAFFIC
+# creates artificial aircraft takes the place of the stick.   packaging/test.sh PACKAGE TRAFFIC [OLDER-PACKAGE]
 # GitHub does this. Do not run it on a computer that you use.
 set -euo pipefail
 package=$(realpath "$1")
 traffic=$(realpath "$2")
+older=${3:+$(realpath "$3")}
 files=$(realpath "$(dirname "$0")/../.github/compatibility.py")
 
 check() { # DESCRIPTION COMMAND...
@@ -34,6 +35,24 @@ client.sendall(b"RTL0\0\0\0\x05\0\0\0\x1d")
 subprocess.run(["traffic", "steady=1", "seconds=3600"], stdout=client)
 END
 sudo chmod 755 /usr/local/bin/rtl_sdr /usr/local/bin/rtl_tcp
+
+if [ -n "$older" ]; then
+    echo "== an upgrade from the version before"
+    sudo apt-get install -yq "$older" | tail -2
+    before=$(glint --version)
+    sudo sed -i 's/^DECODER_OPTIONS=.*/DECODER_OPTIONS="--lat 51.5 --lon -0.12"/' /etc/default/glint
+    sudo systemctl restart glint
+    check "$before works" within 40 all_aircraft
+    settings=$(md5sum < /etc/default/glint)
+    sudo apt-get install -yq "$package" | tail -2
+    echo "$before became $(glint --version)"
+    check "it is another version" [ "$before" != "$(glint --version)" ]
+    check "the settings are kept" [ "$settings" = "$(md5sum < /etc/default/glint)" ]
+    check "it runs again without being asked" within 10 active glint
+    sudo rm -f /run/readsb/aircraft.json
+    check "all aircraft are in the files again" within 40 all_aircraft
+    sudo apt-get purge -yq glint | tail -1
+fi
 
 echo "== a new station"
 sudo apt-get install -yq "$package" | tail -4
