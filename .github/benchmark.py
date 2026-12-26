@@ -82,7 +82,7 @@ for aircraft in (50, 100, 300, 600, 1000):
     for command in programs:
         out, time = cost(command)
         counts.append(sum(line.startswith(b"*") for line in out.splitlines()))
-        row += [f"{counts[-1]:,}", f"{100 * time / SECONDS:.1f} %"]
+        row += [f"{counts[-1]:,}", f"{100 * time / SECONDS:.2f} %"]
     rows.append(row)
     if counts[0] < 0.99 * counts[1]:
         problems.append(f"{aircraft} aircraft: only {counts[0]} messages instead of {counts[1]}")

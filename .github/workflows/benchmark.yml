@@ -36,3 +36,10 @@ jobs:
           readsb/readsb --version
       - name: Compare
         run: python3 .github/benchmark.py target/release/glint target/release/examples/traffic target/release/examples/versus before/usr/bin/glint readsb/readsb | tee -a "$GITHUB_STEP_SUMMARY"; exit "${PIPESTATUS[0]}"
+      - name: A busy station
+        run: |
+          printf '\n## A busy station\n\n' >> "$GITHUB_STEP_SUMMARY"
+          for aircraft in 100 600 1000; do
+            python3 .github/load.py target/release/glint target/release/examples/traffic $aircraft 30 12 | tee -a "$GITHUB_STEP_SUMMARY"
+            [ "${PIPESTATUS[0]}" = 0 ]
+          done
