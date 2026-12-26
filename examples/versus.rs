@@ -218,7 +218,7 @@ fn main() {
         command.args(["--device-type", "ifile", "--ifile", "-", "--iformat", "UC8", "--no-interactive", "--raw", "--mlat"]).args(&options);
         (!program.is_empty()).then_some(command)
     };
-    let config = Config { threshold: number("threshold", "1.5") as f32, repair: number("fix", "2") as usize };
+    let config = Config { threshold: number("threshold", "1.5") as f32, repair: number("fix", "3") as usize };
 
     if let Some(name) = settings.get("file") {
         let recording = std::fs::File::open(name).expect("the recording can be opened");
@@ -253,7 +253,7 @@ fn main() {
                 amplitude *= 10f64.powf(random.fraction() * 25.0 / 20.0);
             }
             let drift = drift * (2.0 * random.fraction() - 1.0) / 120e-6;
-            transmissions.push(Transmission { frame, start, amplitude, offset: offset * random.normal().0, drift, phase: random.fraction(), steady });
+            transmissions.push(Transmission { frame, start, amplitude, offset: offset * random.normal().0, drift, phase: random.fraction(), steady, ..Transmission::default() });
         };
         for index in 0..2 * AIRCRAFT {
             let frame = frame(&mut random, 17, addresses[index % AIRCRAFT]);

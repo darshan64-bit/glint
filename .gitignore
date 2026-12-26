@@ -2,4 +2,5 @@
 # Test tools and recordings of the author
 /lab
 *.iq
+!tests/recordings/*.iq
 *.bin

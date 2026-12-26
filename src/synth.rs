@@ -8,7 +8,7 @@
 //!
 //! What is modelled: pulses with sloped edges, any start time (in steps of 1/20 sample), a carrier
 //! that is off frequency, the filter of the receiver, noise, and the 8-bit converter with its
-//! limits. What is not: echoes, drifting transmitters, Mode A/C replies.
+//! limits. Mode A/C replies as well, because they get in the way. What is not: echoes.
 
 use std::f64::consts::{PI, TAU};
 
@@ -57,6 +57,8 @@ impl Random {
 pub struct Transmission {
     /// The frame, 7 or 14 bytes.
     pub frame: Vec<u8>,
+    /// Pulses of something else in place of a frame: when each one starts, and how long it is, in microseconds.
+    pub pulses: Vec<(f64, f64)>,
     /// When the first preamble pulse begins, in samples. Rounded to 1/20 sample.
     pub start: f64,
     /// Strength of a steady carrier as strong as the pulses, in steps of the 8-bit converter.
@@ -73,7 +75,7 @@ pub struct Transmission {
 
 impl Default for Transmission {
     fn default() -> Self {
-        Self { frame: Vec::new(), start: 0.0, amplitude: 0.0, offset: 0.0, drift: 0.0, phase: 0.0, steady: true }
+        Self { frame: Vec::new(), pulses: Vec::new(), start: 0.0, amplitude: 0.0, offset: 0.0, drift: 0.0, phase: 0.0, steady: true }
     }
 }
 
@@ -183,58 +185,59 @@ impl Receiver {
     }
 }
 
-/// The transmission in fine steps, as I and Q.
-fn modulate(transmission: &Transmission) -> Vec<(f32, f32)> {
-    let bits = transmission.frame.len() * 8;
-    let mut pulses = vec![false; PREAMBLE + 2 * bits];
-    for half in PREAMBLE_PULSES {
-        pulses[half] = true;
+/// When the pulses of this transmission begin and end, in fine steps. Those that touch are a single one.
+fn pulses(transmission: &Transmission) -> Vec<(usize, usize)> {
+    if !transmission.pulses.is_empty() {
+        let steps = |time: f64| (time * (2 * HALF_BIT) as f64).round() as usize;
+        return transmission.pulses.iter().map(|&(start, length)| (steps(start), steps(start) + steps(length))).collect();
     }
-    for bit in 0..bits {
+    let bits = (0..transmission.frame.len() * 8).map(|bit| {
         // A 1 has its pulse in the first half of the bit, a 0 in the second half.
         let one = transmission.frame[bit / 8] >> (7 - bit % 8) & 1 == 1;
-        pulses[PREAMBLE + 2 * bit + usize::from(!one)] = true;
+        PREAMBLE + 2 * bit + usize::from(!one)
+    });
+    let mut pulses: Vec<(usize, usize)> = Vec::new();
+    for half in PREAMBLE_PULSES.into_iter().chain(bits) {
+        let (start, end) = (half * HALF_BIT, (half + 1) * HALF_BIT);
+        match pulses.last_mut() {
+            Some(last) if last.1 == start => last.1 = end,
+            _ => pulses.push((start, end)),
+        }
     }
-    let on = |half: i64| usize::try_from(half).ok().and_then(|half| pulses.get(half)).copied().unwrap_or(false);
+    pulses
+}
+
+/// The transmission in fine steps, as I and Q.
+fn modulate(transmission: &Transmission) -> Vec<(f32, f32)> {
     // Edges of about 0.08 µs, inside what the standard allows, half way up at the nominal time.
-    let slope = 4;
+    const SLOPE: usize = 4;
     let rate = 2_400_000.0 * FINE as f64;
+    let pulses = pulses(transmission);
+    let mut wave = vec![(0.0, 0.0); pulses.last().map_or(0, |last| last.1 + SLOPE / 2)];
     let mut random = Random::new(transmission.start.to_bits());
-    // Two pulses in a row are one long pulse, so only a pause can change the phase.
     let mut phase = transmission.phase;
-    let phases: Vec<f64> = pulses
-        .iter()
-        .map(|&on| {
-            if !on && !transmission.steady {
-                phase = random.fraction();
-            }
-            phase
-        })
-        .collect();
-    (-(slope as i64) / 2..((pulses.len() * HALF_BIT) as i64 + slope as i64 / 2))
-        .skip(slope / 2)
-        .map(|step| {
-            let half = step.div_euclid(HALF_BIT as i64);
-            let inside = step.rem_euclid(HALF_BIT as i64) as f64 + 0.5;
-            let level = |on: bool| f64::from(u8::from(on));
-            let edge = slope as f64 / 2.0;
-            let (now, before, after) = (level(on(half)), level(on(half - 1)), level(on(half + 1)));
-            let left = inside / edge;
-            let right = (HALF_BIT as f64 - inside) / edge;
-            let height = if left < 1.0 {
-                (now + before) / 2.0 + (now - before) / 2.0 * left
-            } else if right < 1.0 {
-                (now + after) / 2.0 + (now - after) / 2.0 * right
-            } else {
-                now
-            };
+    for (start, end) in pulses {
+        for (step, sample) in wave.iter_mut().enumerate().take(end + SLOPE / 2).skip(start.saturating_sub(SLOPE / 2)) {
+            let middle = step as f64 + 0.5;
+            let height = ((middle - start as f64).min(end as f64 - middle) / SLOPE as f64 + 0.5).clamp(0.0, 1.0) * transmission.amplitude;
             let time = step as f64 / rate;
-            let phase = phases[half.clamp(0, phases.len() as i64 - 1) as usize];
             let (sin, cos) = (TAU * (phase + (transmission.offset + transmission.drift * time / 2.0) * time)).sin_cos();
-            let height = height * transmission.amplitude;
-            ((height * cos) as f32, (height * sin) as f32)
-        })
-        .collect()
+            *sample = ((height * cos) as f32, (height * sin) as f32);
+        }
+        if !transmission.steady {
+            phase = random.fraction();
+        }
+    }
+    wave
+}
+
+/// The pulses of an old transponder that knows only Mode A and C, as [`Transmission::pulses`]. The code is a squawk,
+/// written as in 0x7700, or an altitude in the same form. Such replies are the most frequent signals on 1090 MHz.
+pub fn old_reply(code: u16) -> Vec<(f64, f64)> {
+    // In the order in which they are sent, between two pulses that are always there. One place stays empty.
+    let bits = [0x10, 0x1000, 0x20, 0x2000, 0x40, 0x4000, 0, 0x100, 0x1, 0x200, 0x2, 0x400, 0x4];
+    let sent = (1..).zip(bits).filter(|(_, bit)| code & bit != 0).map(|(place, _)| place);
+    std::iter::once(0).chain(sent).chain([14]).map(|place| (1.45 * f64::from(place), 0.45)).collect()
 }
 
 /// Frames as aircraft send them, for tests.
@@ -302,17 +305,48 @@ pub mod frames {
 
     /// DF 20: an altitude together with 56 bits from a register of the aircraft.
     pub fn register_reply(address: u32, feet: i32, content: u64) -> Vec<u8> {
+        longer(altitude_reply(address, feet), 20, address, content)
+    }
+
+    /// DF 21: a squawk together with 56 bits from a register of the aircraft.
+    pub fn register_squawk_reply(address: u32, squawk: u16, content: u64) -> Vec<u8> {
+        longer(squawk_reply(address, squawk), 21, address, content)
+    }
+
+    /// DF 0: the answer to another aircraft that wants to avoid a collision. It tells the altitude.
+    pub fn air_reply(address: u32, feet: i32) -> Vec<u8> {
         let code = altitude_code(feet).to_be_bytes();
-        let mut frame = vec![20 << 3, 0, code[2], code[3]];
-        frame.extend_from_slice(&content.to_be_bytes()[1..]);
-        sealed(frame, address)
+        sealed(vec![0, 0, code[2], code[3]], address)
+    }
+
+    /// DF 16: the same with 56 bits more.
+    pub fn long_air_reply(address: u32, feet: i32, content: u64) -> Vec<u8> {
+        longer(altitude_reply(address, feet), 16, address, content)
+    }
+
+    /// The first 32 bits of this reply with another format and 56 bits behind them.
+    fn longer(mut reply: Vec<u8>, format: u8, address: u32, content: u64) -> Vec<u8> {
+        reply.truncate(4);
+        reply[0] = format << 3;
+        reply.extend_from_slice(&content.to_be_bytes()[1..]);
+        sealed(reply, address)
+    }
+
+    /// The content of the register with the callsign.
+    pub fn callsign_register(text: &str) -> u64 {
+        0x20 << 48 | callsign(text) & 0xFFFF_FFFF_FFFF
     }
 
     /// DF 11: the answer to a call to all aircraft.
     pub fn all_call(address: u32) -> Vec<u8> {
+        all_call_of(address, 0)
+    }
+
+    /// DF 11: the answer to the call of a radar with this code.
+    pub fn all_call_of(address: u32, radar: u8) -> Vec<u8> {
         let mut frame = vec![11 << 3 | 5];
         frame.extend_from_slice(&address.to_be_bytes()[1..]);
-        sealed(frame, 0)
+        sealed(frame, u32::from(radar))
     }
 }
 
@@ -364,6 +398,20 @@ mod tests {
     }
 
     #[test]
+    fn old_replies_have_the_pulses_of_their_code() {
+        // The first and the last pulse frame the code. 0x7777 has all of them but the one in the middle.
+        let starts = |code: u16| old_reply(code).iter().map(|&(start, _)| (start / 1.45).round() as u32).collect::<Vec<_>>();
+        assert_eq!((starts(0), starts(0x7777)), (vec![0, 14], (0..15).filter(|&place| place != 7).collect()));
+        assert_eq!(starts(0x4001), [0, 6, 9, 14]);
+        let transmission = Transmission { pulses: old_reply(0x4001), start: 100.0, amplitude: 100.0, ..Transmission::default() };
+        let recording = Receiver::new(Filter::Mean, 0.0, 0).record(&[transmission], 400);
+        // The mean over the time of the reply: 4 pulses of 0.45 µs in 20.75 µs.
+        let mean = (100..150).map(|sample| amplitude(&recording, sample)).sum::<f64>() / 50.0;
+        // In silence, the converter still shows half a step for I and for Q.
+        assert!((mean / (100.0 * 4.0 * 0.45 * 2.4 / 50.0 + 0.64) - 1.0).abs() < 0.04, "{mean}");
+    }
+
+    #[test]
     fn strong_signals_hit_the_limits_of_the_converter() {
         let transmission = Transmission { frame: vec![0xFF; 14], start: 10.0, amplitude: 500.0, ..Transmission::default() };
         let recording = Receiver::new(Filter::Mean, 1.0, 0).record(&[transmission], 400);
@@ -395,9 +443,21 @@ mod tests {
         assert_eq!((callsign.callsign.unwrap().as_str(), callsign.category), ("GLT42   ", Some(0xA3)));
         assert_eq!(Report::read(&frames::altitude_reply(1, 36_000)).altitude, Some(36_000));
         assert_eq!(Report::read(&frames::squawk_reply(1, 0x7421)).squawk, Some(0x7421));
-        for (frame, address) in [(frames::altitude_reply(0x40_0001, 0), 0x40_0001), (frames::register_reply(0x40_0002, 1000, 5), 0x40_0002)] {
-            assert_eq!(crate::crc::check(&frame), crate::crc::Parity::Address(address));
+        let register = frames::callsign_register("GLT42");
+        for (format, frame, altitude, squawk) in [
+            (0, frames::air_reply(0x40_0001, 0), Some(0), None),
+            (4, frames::altitude_reply(0x40_0001, 0), Some(0), None),
+            (5, frames::squawk_reply(0x40_0001, 0x1234), None, Some(0x1234)),
+            (16, frames::long_air_reply(0x40_0001, 9000, 0), Some(9000), None),
+            (20, frames::register_reply(0x40_0001, 1000, register), Some(1000), None),
+            (21, frames::register_squawk_reply(0x40_0001, 0x4321, register), None, Some(0x4321)),
+        ] {
+            assert_eq!((crate::crc::format(&frame), crate::crc::check(&frame)), (format, crate::crc::Parity::Address(0x40_0001)));
+            let report = Report::read(&frame);
+            assert_eq!((report.altitude, report.squawk), (altitude, squawk), "DF {format}");
         }
+        assert_eq!(crate::modes::Register::Callsign.read(&frames::register_reply(1, 0, register)[4..11]).unwrap().callsign.unwrap().as_str(), "GLT42   ");
         assert_eq!(crate::crc::check(&frames::all_call(0x40_0001)), crate::crc::Parity::Whole);
+        assert_eq!(crate::crc::check(&frames::all_call_of(0x40_0001, 9)), crate::crc::Parity::Interrogator(9));
     }
 }
