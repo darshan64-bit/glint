@@ -1193,6 +1193,9 @@ impl Matcher {
     const SAMPLES: usize = Self::ROW * (Self::ROWS - 1) + Self::COLUMNS;
     /// Magnitudes are rounded to steps of 32, so that five pulses of six ticks fit into 16 bits.
     const STEP: u16 = 32;
+    /// The pulses of the preamble are as strong as those of the bits. If their mean is less than this part of that of
+    /// the bits, a frame begins soon, but not here: something looked like a preamble shortly before it.
+    const LEAST_PREAMBLE: f32 = 0.6;
 
     /// The functions for each phase in which the data can start. Everything that depends on it is known when the
     /// program is built.
@@ -1312,7 +1315,9 @@ impl Matcher {
         let (tick, start) = (first + best, phase + best);
         let covered = covered_by_preamble(tick) + Self::COVERED[start % SAMPLE](part(start));
         let share = share(most as f32 * f32::from(Self::STEP), covered, energy(samples, tick, Self::BITS));
-        (tick, (share >= EXPLAINED[0]).then(|| self.bits(start)), share)
+        let (preamble, bits) = (f32::from(sums[best]), (most - u32::from(sums[best])) as f32);
+        let strong = preamble / PREAMBLE_PULSES.len() as f32 >= Self::LEAST_PREAMBLE * bits / Self::BITS as f32;
+        (tick, (strong && share >= EXPLAINED[0]).then(|| self.bits(start)), share)
     }
 
     /// The first bits of a frame whose data starts at this tick of the first row.
