@@ -9,6 +9,7 @@
 Meanwhile other programs come and go, fall asleep, and send rubbish. Glint must stay as small as it was, and every hour
 must bring as many messages as the one before. The result is a line in Markdown.
 """
+import contextlib
 import json
 import mmap
 import os
@@ -66,13 +67,14 @@ def again_and_again(name, visit, seed):
 
 
 def feed(pipe, rounds):
-    with open(recording, "rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data, memoryview(data) as view:
+    with open(recording, "rb") as file:
+        data = memoryview(mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ))
+    with contextlib.suppress(BrokenPipeError), pipe:
         for _ in range(rounds):
-            for start in range(0, len(view), 1 << 20):
-                part = view[start:start + (1 << 20)]
+            for start in range(0, len(data), 1 << 20):
+                part = data[start:start + (1 << 20)]
                 while part:
                     part = part[os.write(pipe.fileno(), part):]
-    pipe.close()
 
 
 def memory(process):
