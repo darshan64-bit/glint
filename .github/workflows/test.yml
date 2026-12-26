@@ -80,4 +80,6 @@ jobs:
           grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
           cd dist
           sha256sum glint-*.deb | tee SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Glint ${GITHUB_REF_NAME#v}" --notes-file ../docs/CHANGES.md glint-*.deb SHA256SUMS
+          # Only what is new in this version, with every point in one line.
+          awk '/^## /{version++; next} version==1 && /^  /{sub(/^ +/, " "); printf "%s", $0; next} version==1 {printf "\n%s", $0}' ../docs/CHANGES.md > ../notes
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Glint ${GITHUB_REF_NAME#v}" --notes-file ../notes glint-*.deb SHA256SUMS
