@@ -141,6 +141,19 @@ Messages at random moments, so that many overlap. Their strengths lie anywhere f
 
 `cargo run --release --example versus -- levels=8 busy=1000 frames=6000`
 
+### Computing time under a busy sky
+
+Artificial aircraft, each of which sends about nine messages per second. Share of one core of a Raspberry Pi 3A+,
+without the stick:
+
+| Aircraft | Messages per second | Glint | readsb |
+|---:|---:|---:|---:|
+| 50 | 460 | 7.6 % | 10.8 % |
+| 300 | 2,760 | 24 % | 15 % |
+
+So Glint needs less when little is going on, and more under a very busy sky. In both cases it read more messages
+than readsb (1 % and 3 % more; these signals were strong).
+
 ### Noise in gusts
 
 As near a mobile phone tower: half of the time the noise is stronger, for 70 to 500 µs each. The strength of the
