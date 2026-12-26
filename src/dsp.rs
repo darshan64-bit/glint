@@ -19,7 +19,8 @@
 //! 1. [`magnitudes`]: I and Q become the strength of the signal.
 //! 2. `NoiseFloor`: the weakest eighth of the last 7 ms tells how strong the noise is at its quietest.
 //! 3. `Preambles`: for all five phases of every sample, do four pulses stand out from the noise and
-//!    from the silence around them? Is there anything behind them?
+//!    from the silence around them? Is there anything behind them? In a short pause of strong noise it is
+//!    enough to stand out clearly from that silence.
 //! 4. `Matcher`: when exactly does the frame begin, and is it one at all? Noise can get stronger from one
 //!    moment to the next, near a mobile phone tower for example, and then everything stands out. So this
 //!    step does not ask how strong something is, but how much of the energy in 40 bits the pulses explain.
@@ -31,10 +32,14 @@
 //!    along the direction in which the carrier points. That leaves out half of the noise, which is
 //!    worth 1 to 2 dB. The first reading has to come before it: only where the pulses are, wrong
 //!    ones included, can the carrier be followed.
-//! 7. Parity. The scores tell for every bit how much worse its opposite would fit. A damaged frame may be
-//!    repaired, but only in the bits that are the most doubtful ones.
+//! 7. `NoiseAlong`: what the pulses of the first reading do not explain is noise. So before a frame is read
+//!    again, this tells how strong the noise was in each part of it. Bits that were hit by something else then
+//!    count as doubtful, however clear they look.
+//! 8. Parity. The scores tell for every bit how much worse its opposite would fit. A damaged frame is
+//!    repaired if up to three of its most doubtful bits explain the damage, see [`crc::repair`]. Formats that
+//!    carry an address in the parity are repaired, too: there it has to lead to an aircraft that is known.
 
-use crate::crc::{self, Length, Parity, Repairs, LONG_BITS};
+use crate::crc::{self, Length, Parity, LONG_BITS, MOST_REPAIRED};
 
 /// Samples per second this module works with.
 pub const SAMPLE_RATE: u32 = 2_400_000;
@@ -48,7 +53,8 @@ const BIT: usize = 12;
 const PREAMBLE: usize = 96;
 /// When the four pulses of the preamble begin.
 const PREAMBLE_PULSES: [usize; 4] = [0, 12, 42, 54];
-/// The last bits of a frame: the parity, in most formats mixed with the address.
+/// The first bits of a frame: the format. And the last ones: the parity, in most formats mixed with the address.
+const FORMAT_BITS: usize = 5;
 const ADDRESS_BITS: usize = 24;
 
 /// Samples that are searched for preambles in one go.
@@ -67,10 +73,10 @@ const EXPLAINED: [f32; 3] = [0.745, 0.76, 0.765];
 /// So many bits tell a transmission that goes on from silence.
 const ENOUGH_BITS: usize = 8;
 
-/// A repair is refused if there are more than this many ways to repair one or two bits that are at least as
-/// likely. Out of 2^24 random frames, so many can be "repaired" by mistake. That is no more than if a single
-/// bit of a long frame were repaired without looking at its doubt.
-const MOST_REPAIRS: usize = LONG_BITS;
+/// Where a repair leads to a known address or radar, the bits must not be less doubtful than this in all: the natural
+/// logarithm of how many times less likely they are the other way round. A frame that arrived clearly from an aircraft
+/// that is not known yet shall not be bent until it fits to another one with a similar address.
+const MOST_DOUBT: f32 = 10.0;
 
 /// Magnitude of the smallest step of I or Q (which is half a step: they lie at ±0.5, ±1.5 ...).
 const UNIT: f32 = 181.0;
@@ -100,6 +106,8 @@ struct NoiseFloor {
     mean: f32,
     /// Mean magnitude of the piece in the middle, if those of the last block are put in order.
     usual: f32,
+    /// The lowest mean of about the last second. While the noise is strong for long, there are short pauses in it.
+    lowest: f32,
     /// The sum of the squares of an eighth of each magnitude, and how many they are.
     received: (u64, u64),
 }
@@ -114,9 +122,11 @@ impl NoiseFloor {
     /// of 32 by 9.2 %, and an eighth of all values lies more than 1.15 times the spread below the
     /// mean. That is 0.894. A little traffic takes away the strongest pieces and moves it up to 0.90.
     const BIAS: f32 = 0.90;
+    /// So much does `lowest` rise with every new mean, 1.7 ms after the last one. In a second it doubles.
+    const RISE: f32 = 1.0012;
 
     fn new() -> Self {
-        Self { pieces: [0; Self::PIECES], seen: 0, mean: 0.0, usual: 0.0, received: (0, 0) }
+        Self { pieces: [0; Self::PIECES], seen: 0, mean: 0.0, usual: 0.0, lowest: f32::INFINITY, received: (0, 0) }
     }
 
     /// Takes in one block.
@@ -144,6 +154,7 @@ impl NoiseFloor {
             let pieces = &mut pieces[..self.seen.min(Self::PIECES)];
             let part = pieces.len() / Self::PART;
             self.mean = f32::from(*pieces.select_nth_unstable(part).1) / Self::BIAS;
+            self.lowest = self.mean.min(self.lowest * Self::RISE).max(1.0);
         }
     }
 
@@ -156,10 +167,22 @@ impl NoiseFloor {
         piece.iter().map(|&sample| u32::from(sample / 8).pow(2)).sum()
     }
 
-    /// Mean power of the noise, from the mean magnitude of a Rayleigh distribution.
+    /// Mean power of the noise at its quietest.
     fn power(&self) -> f32 {
-        self.mean * self.mean * 4.0 / std::f32::consts::PI
+        noise_power(self.mean)
     }
+
+    /// Mean power of the noise around the preamble that starts with sample 17 of these: before it and in its gaps.
+    fn power_around(&self, samples: &[u16; 36]) -> f32 {
+        let silent = samples[..16].iter().chain(&samples[22..25]).chain(&samples[30..36]);
+        let sum: u32 = silent.map(|&sample| u32::from(sample)).sum();
+        noise_power((sum as f32 / 25.0).max(self.lowest))
+    }
+}
+
+/// Mean power of noise with this mean magnitude, which follows a Rayleigh distribution.
+fn noise_power(mean: f32) -> f32 {
+    mean * mean * 4.0 / std::f32::consts::PI
 }
 
 /// Positions that are searched: the block, and one before and behind it to recognise peaks at its ends.
@@ -219,6 +242,10 @@ impl Preambles {
     const SEEN: usize = HEAD - 1 + PLACES + Self::DATA + 32;
     /// So many times stronger than noise must the data be, in which there is a pulse half of the time.
     const DATA_LEVEL: f32 = 1.2;
+    /// Pulses that reach this value may be much stronger than the scale: they are looked at again on another one, with
+    /// steps that are so many times twice as large.
+    const FULL: u8 = 250;
+    const COARSER: u32 = 3;
 
     fn new() -> Self {
         Self { coarse: [0; Self::SEEN], shift: 0, four: [0; Self::SEEN], sixteen: [0; Self::SEEN], found: [0; PLACES], marks: [0; BLOCK], peaks: Vec::with_capacity(BLOCK / 2) }
@@ -229,20 +256,17 @@ impl Preambles {
     fn search(&mut self, samples: &[u16], floor: &NoiseFloor, threshold: f32, positions: usize) {
         // Noise at its quietest shall be 16 to 32 steps strong, but during gusts not more than 48 to 96. What is
         // stronger than 255 only counts so much.
-        self.shift = ((floor.mean / 16.0).max(floor.usual / 48.0) as u32).checked_ilog2().unwrap_or(0);
-        Self::cut(samples, self.shift, &mut self.coarse);
-        Self::means(&self.coarse, 1, &mut self.four);
-        Self::means(&self.four, 4, &mut self.sixteen);
-        let from = |sample: usize| Self::from(&self.coarse, sample);
-        Self::pulses(&mut self.found, [0, 1, 2, 3, 4, 8, 9, 10, 11, 12].map(from));
-
-        let steps = |magnitude: f32| (magnitude / (1 << self.shift) as f32).ceil().min(255.0) as u8;
-        let (limit, data_limit) = (steps(floor.mean * threshold), steps(floor.mean * Self::DATA_LEVEL));
-        let [data, more_data] = [Self::DATA, Self::DATA + 16].map(|sample| Self::block(&self.sixteen, sample));
-        let before = self.sixteen[HEAD - Self::BEFORE..][..BLOCK].try_into().expect("enough samples before the block");
-        // The samples 5 to 7 and 13 to 18 are silent whatever the phase. Little of the second pulse reaches into 4.
-        let silent = [4, 14].map(|sample| Self::block(&self.four, sample));
-        Self::mark(&mut self.marks, &self.found, [limit, data_limit], silent, [data, more_data], before);
+        let shift = ((floor.mean / 16.0).max(floor.usual / 48.0) as u32).checked_ilog2().unwrap_or(0);
+        self.look(samples, floor, threshold, shift, 0);
+        if self.found.iter().fold(0, |most, &found| most.max(found)) >= Self::FULL {
+            // Strong pulses do not stand out from something else that is strong, if both are off the scale.
+            let mut weak = self.marks;
+            for (mark, &found) in weak.iter_mut().zip(&self.found[1..]) {
+                *mark &= u8::from(found < Self::FULL);
+            }
+            self.look(samples, floor, threshold, shift + Self::COARSER, (Self::FULL >> Self::COARSER) - 3);
+            self.marks.iter_mut().zip(weak).for_each(|(mark, weak)| *mark |= weak);
+        }
         self.peaks.clear();
         for (index, eight) in self.marks.chunks_exact(8).enumerate() {
             // Most of the time there is nothing. A mark is the lowest bit of its byte.
@@ -257,9 +281,22 @@ impl Preambles {
         }
     }
 
-    /// How strong the pulses are on average of the preamble that starts in this sample of the block, as a magnitude.
-    fn strength(&self, position: usize) -> f32 {
-        f32::from(self.found[position + 1]) * (1 << self.shift) as f32
+    /// One look at the block, with magnitudes in steps of `1 << shift`. The pulses must be `least` steps strong.
+    fn look(&mut self, samples: &[u16], floor: &NoiseFloor, threshold: f32, shift: u32, least: u8) {
+        self.shift = shift;
+        Self::cut(samples, shift, &mut self.coarse);
+        Self::means(&self.coarse, 1, &mut self.four);
+        Self::means(&self.four, 4, &mut self.sixteen);
+        let from = |sample: usize| Self::from(&self.coarse, sample);
+        Self::pulses(&mut self.found, [0, 1, 2, 3, 4, 8, 9, 10, 11, 12].map(from));
+
+        let steps = |magnitude: f32| (magnitude / (1 << shift) as f32).ceil().min(255.0) as u8;
+        let limits = [floor.mean, floor.lowest].map(|noise| [steps(noise * threshold).max(least), steps(noise * Self::DATA_LEVEL)]);
+        let data = [Self::DATA, Self::DATA + 16].map(|sample| Self::block(&self.sixteen, sample));
+        let before = self.sixteen[HEAD - Self::BEFORE..][..BLOCK].try_into().expect("enough samples before the block");
+        // The samples 5 to 7 and 13 to 18 are silent whatever the phase. Little of the second pulse reaches into 4.
+        let silent = [4, 14].map(|sample| Self::block(&self.four, sample));
+        Self::mark(&mut self.marks, &self.found, limits, silent, data, before);
     }
 
     /// For all places, the value so many samples later.
@@ -301,6 +338,9 @@ impl Preambles {
     }
 
     /// Marks the places at which the pulses stand out from the noise, and more than right before and right behind.
+    /// `usual` and `lowest` are the limits for the pulses and for the data, from the noise of the last 7 ms and of the
+    /// quietest moments before. The higher ones do not count for what is twice as strong as the silence around it:
+    /// noise that comes in gusts has pauses in which messages arrive clearly.
     ///
     /// The noise at its quietest does not say much if it comes in gusts, as it does near mobile phone towers: then
     /// one of 25 samples looks like a preamble. But nearly all gusts last longer than a preamble. So the pulses and
@@ -309,7 +349,7 @@ impl Preambles {
     ///
     /// The parts of these factors were found with 10 minutes from an antenna. They leave one of 110 samples, and lose
     /// one of 160 messages.
-    fn mark(marks: &mut [u8; BLOCK], found: &[u8; PLACES], [limit, data_limit]: [u8; 2], silent: [&[u8; BLOCK]; 2], data: [&[u8; BLOCK]; 2], before: &[u8; BLOCK]) {
+    fn mark(marks: &mut [u8; BLOCK], found: &[u8; PLACES], [usual, lowest]: [[u8; 2]; 2], silent: [&[u8; BLOCK]; 2], data: [&[u8; BLOCK]; 2], before: &[u8; BLOCK]) {
         for (place, mark) in marks.iter_mut().enumerate() {
             // The first place belongs to the sample before the block.
             let [last, here, next] = [found[place], found[place + 1], found[place + 2]];
@@ -320,10 +360,12 @@ impl Preambles {
             let half = |value: u8| mean(value, 0);
             let (quarter, eighth) = (half(half(silence)), half(half(half(silence))));
             let more = silence.saturating_add(quarter);
+            let (one_and_a_half, twice) = (quiet.saturating_add(half(quiet)), quiet.saturating_add(quiet));
+            let (limit, data_limit) = (usual[0].min(twice).max(lowest[0]), usual[1].min(one_and_a_half).max(lowest[1]));
             // Where even neighbours are too strong to be told apart, all of them count.
             let pulses_needed = limit.max(more).max(last).max(next.saturating_add(1));
             let data_needed = data_limit.max(silence.saturating_add(eighth));
-            let both_needed = quiet.saturating_add(half(quiet)).min(more.saturating_add(silence));
+            let both_needed = one_and_a_half.min(more.saturating_add(silence));
             *mark = u8::from(here >= pulses_needed) & u8::from(data >= data_needed) & u8::from(lower_mean(here, data) >= both_needed);
         }
     }
@@ -494,6 +536,8 @@ impl Levels {
     /// Real pulses are never exactly as strong as expected. This part of their power counts as noise,
     /// which keeps the scores of strong signals sensible.
     const SPREAD: f32 = 0.006;
+    /// For a kind of noise that does not occur.
+    const NONE: Self = Self { gain: [0.0; SAMPLE + 1], cost: [0.0; SAMPLE + 1], steps: [0; SAMPLE + 1] };
 
     /// `signal` and `noise` are powers: squares of magnitudes.
     fn new(signal: f32, noise: f32) -> Self {
@@ -634,12 +678,96 @@ impl Reading {
     }
 }
 
-/// In how many ways one or two bits can be turned around for no more doubt than `cost`.
-fn ways_to_repair(mut doubts: [f32; LONG_BITS], cost: f32) -> usize {
-    doubts.sort_unstable_by(f32::total_cmp);
-    let single = doubts.partition_point(|&doubt| doubt <= cost);
-    let pairs: usize = (0..single).map(|first| doubts[first + 1..].partition_point(|&second| doubts[first] + second <= cost)).sum();
-    single + pairs
+/// How strong the noise was in each part of a frame that has been read once, wrong bits included.
+///
+/// Noise that comes in gusts gets stronger and weaker within a frame, and other transmissions hit some of its bits.
+/// What the pulses of the first reading do not explain tells where. A wrong bit explains nothing at all, so the
+/// noise seems strong there, which is right: that part cannot be trusted.
+struct NoiseAlong {
+    /// Which kind of noise surrounds each sample, counted from the one in which the preamble begins.
+    kinds: [u8; TAIL],
+    /// Number of the first of these samples.
+    first: usize,
+    /// Mean power of the weakest kind.
+    lowest: f32,
+    /// One bit for every kind that occurs.
+    occur: u32,
+}
+
+impl NoiseAlong {
+    /// Kinds of noise, each stronger than the one before by a half and by a third in turns: 27 dB in all.
+    const KINDS: usize = 18;
+    /// So many samples before and behind each one tell how strong the noise is there: 10 µs in all.
+    const REACH: usize = 12;
+    /// The mean of the whole frame counts as much as so many samples.
+    const WHOLE: f32 = 4.0;
+
+    fn new() -> Self {
+        Self { kinds: [0; TAIL], first: 0, lowest: 1.0, occur: 1 }
+    }
+
+    /// Finds out how strong the noise is along the frame, but nowhere below `lowest`. Returns the power of the pulses.
+    fn measure(&mut self, samples: &[u16], tick: usize, bytes: &[u8; LONG_BITS / 8], bits: usize, lowest: f32) -> f32 {
+        let phase = tick % SAMPLE;
+        let length = (phase + PREAMBLE + BIT * bits) / SAMPLE + 1;
+        (self.first, self.lowest) = (tick / SAMPLE, lowest);
+        let samples = &samples[self.first..][..length];
+        let mut ticks = [0.0_f32; TAIL];
+        covered(pulses(phase, bytes, bits), |sample, covered| ticks[sample] = covered as f32);
+        let ticks = &ticks[..length];
+        // The amplitude of a tick that fits all samples best.
+        let (mut sum, mut share) = (0.0, 0.0);
+        for (ticks, &sample) in ticks.iter().zip(samples) {
+            sum += ticks * f32::from(sample);
+            share += ticks * ticks;
+        }
+        let amplitude = sum / share;
+
+        // What is left are the magnitudes of the noise in the pauses. In the pulses, only the part of the noise along
+        // the carrier changes the magnitude: that is half of its power.
+        let mut rest = [0.0_f32; TAIL];
+        for ((rest, ticks), &sample) in rest.iter_mut().zip(ticks).zip(samples) {
+            let distance = f32::from(sample) - amplitude * ticks;
+            *rest = distance * distance * if *ticks > 0.0 { 2.0 } else { 1.0 };
+        }
+        let mean = rest.iter().sum::<f32>() / length as f32;
+        // Sums up to every sample, as if the frame went on at both ends with its mean.
+        let mut sums = [0.0_f32; TAIL + 2 * Self::REACH + 1];
+        let mut sum = 0.0;
+        for (index, up_to) in sums[1..].iter_mut().enumerate() {
+            sum += index.checked_sub(Self::REACH).and_then(|sample| rest[..length].get(sample)).unwrap_or(&mean);
+            *up_to = sum;
+        }
+        let scale = 1.0 / (lowest * ((2 * Self::REACH + 1) as f32 + Self::WHOLE));
+        self.occur = 0;
+        for (index, kind) in self.kinds[..length].iter_mut().enumerate() {
+            let noise = (sums[index + 2 * Self::REACH + 1] - sums[index] + Self::WHOLE * mean) * scale;
+            // The exponent of a floating point number and the first bit behind it are twice the logarithm to base 2,
+            // more or less.
+            let steps = (noise.max(1.0).to_bits() >> 22) - (1.0_f32.to_bits() >> 22);
+            *kind = steps.min(Self::KINDS as u32 - 1) as u8;
+            self.occur |= 1 << *kind;
+        }
+        (amplitude * SAMPLE as f32).powi(2)
+    }
+
+    /// What pulses of this power look like in each kind of noise.
+    fn levels(&self, signal: f32) -> [Levels; Self::KINDS] {
+        std::array::from_fn(|kind| if self.occur >> kind & 1 == 1 { Levels::new(signal, self.power(kind)) } else { Levels::NONE })
+    }
+
+    /// Mean power of this kind of noise.
+    fn power(&self, kind: usize) -> f32 {
+        // From the lower to the upper border of a kind it is a factor of 3/2 or 4/3. This is the middle.
+        self.lowest * (1 << (kind / 2)) as f32 * if kind % 2 == 0 { 1.225 } else { 1.5 * 1.155 }
+    }
+
+    /// The kind of noise around a sample.
+    #[inline(always)]
+    fn kind(&self, sample: usize) -> usize {
+        // The frame ends in the last sample, but silence behind it is looked at, too.
+        usize::from(self.kinds[(sample - self.first).min(TAIL - 1)])
+    }
 }
 
 /// A point in the plane of I and Q. Multiplying by another one turns it.
@@ -848,7 +976,8 @@ pub enum Evidence {
     Clean,
     /// An all-call reply to the radar with this code, right as received. Only 17 check bits stand behind it.
     CleanForRadar(u8),
-    /// Right after this many doubtful bits were turned around. Never enough to prove an address.
+    /// Right after this many doubtful bits were turned around: for formats with the address in the parity, that is an
+    /// address that was known before. Never enough to prove an address.
     Repaired(u8),
     /// Nothing but the address that the parity leads to: as good as that address is known.
     AddressOnly,
@@ -886,6 +1015,15 @@ impl Frame {
         Self { doubts, ..Self::invented(content, tick, Evidence::AddressOnly) }
     }
 
+    /// The same frame after a repair. `doubts` are those of all its bits.
+    fn repaired(&self, repair: &crc::Repair, doubts: &[f32; LONG_BITS]) -> Self {
+        let mut frame = Self { evidence: Evidence::Repaired(repair.count() as u8), ..self.clone() };
+        repair.apply(&mut frame.bytes);
+        let bits = self.length.bits();
+        frame.doubts.copy_from_slice(&doubts[bits - ADDRESS_BITS..bits]);
+        frame
+    }
+
     /// The 7 or 14 bytes of the frame, after repair if there was one.
     pub fn bytes(&self) -> &[u8] {
         &self.bytes[..self.length.bytes()]
@@ -904,20 +1042,46 @@ impl Frame {
 
     /// The address: the one the frame announces, or the one its parity leads to.
     pub fn address(&self) -> u32 {
-        match self.evidence {
-            Evidence::AddressOnly => crc::residual(self.bytes()),
+        match crc::check(self.bytes()) {
+            Parity::Address(address) => address,
             _ => crc::announced_address(&self.bytes),
         }
+    }
+
+    /// Whether nothing but the parity tells the address.
+    pub fn has_address_in_parity(&self) -> bool {
+        matches!(crc::check(self.bytes()), Parity::Address(_))
     }
 
     /// How much worse the samples fit if an aircraft with this other address has sent the frame. Then the
     /// bits in which the two addresses differ were received wrong.
     ///
-    /// This is the natural logarithm of how many times less likely it is. It only makes sense for
-    /// [`Evidence::AddressOnly`]. The other frames announce their address, and the parity protects it.
+    /// This is the natural logarithm of how many times less likely it is. It only makes sense for frames that
+    /// [have the address in the parity](Self::has_address_in_parity). The others announce it, and the parity protects it.
     pub fn doubt_against(&self, address: u32) -> f32 {
         let differ = self.address() ^ address;
         self.doubts.iter().enumerate().filter(|(bit, _)| differ >> (ADDRESS_BITS - 1 - bit) & 1 == 1).map(|(_, doubt)| doubt).sum()
+    }
+}
+
+/// Decides what is true. A [`Demodulator`] asks about every possible frame. A function that answers whether it believes
+/// a frame will do, but then the formats with an address in the parity are not repaired.
+pub trait Judge {
+    /// Whether to believe this frame.
+    fn believe(&mut self, frame: &Frame) -> bool;
+
+    /// What the parity of a frame of this format may lead to at the moment, in ascending order: for formats with the
+    /// address in the parity, the aircraft that are known, and for format 11 the codes of the radars around. Frames of
+    /// the first kind that lead to anything else are not worth asking about, unless the list is empty.
+    fn expected(&self, format: u8) -> &[u32] {
+        let _ = format;
+        &[]
+    }
+}
+
+impl<F: FnMut(&Frame) -> bool> Judge for F {
+    fn believe(&mut self, frame: &Frame) -> bool {
+        self(frame)
     }
 }
 
@@ -927,13 +1091,13 @@ pub struct Config {
     /// How many times stronger than noise the pulses of a preamble must be on average. Lower finds
     /// weaker signals and costs more computing time.
     pub threshold: f32,
-    /// Up to how many doubtful bits are repaired: 0, 1 or 2.
+    /// Up to how many doubtful bits are repaired, from 0 to 3.
     pub repair: usize,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { threshold: 1.5, repair: 2 }
+        Self { threshold: 1.5, repair: MOST_REPAIRED }
     }
 }
 
@@ -950,9 +1114,9 @@ pub struct Counts {
     pub refused: u64,
     /// Believed frames without a wrong bit.
     pub clean: u64,
-    /// Believed frames with one and with two repaired bits.
-    pub repaired: [u64; 2],
-    /// Believed frames that carry their address only in the parity.
+    /// Believed frames with one, two and three repaired bits.
+    pub repaired: [u64; MOST_REPAIRED],
+    /// Believed frames that carry their address only in the parity, without a repaired bit.
     pub address_only: u64,
 }
 
@@ -965,10 +1129,20 @@ impl Counts {
             read: self.read - earlier.read,
             refused: self.refused - earlier.refused,
             clean: self.clean - earlier.clean,
-            repaired: [self.repaired[0] - earlier.repaired[0], self.repaired[1] - earlier.repaired[1]],
+            repaired: std::array::from_fn(|bits| self.repaired[bits] - earlier.repaired[bits]),
             address_only: self.address_only - earlier.address_only,
         }
     }
+}
+
+/// How strong the pulses of the preamble are on average that starts with the first of these samples, as a magnitude: the
+/// same as in [`Preambles::pulses`], but exact, and however strong they are.
+fn strength(samples: &[u16]) -> f32 {
+    let [a, b, c, d, e, i, j, k, l, m] = [0, 1, 2, 3, 4, 8, 9, 10, 11, 12].map(|sample| u32::from(samples[sample]));
+    let start = 4 * a + 2 * (c + d) + 2 * (i + j) + 4 * l;
+    let middle = 2 * (a + b) + 4 * d + 4 * j + 3 * l + m;
+    let end = 4 * b + 3 * d + e + 3 * j + k + l + 3 * m;
+    start.max(middle).max(end) as f32 / 16.0
 }
 
 /// Whether it is silent in the gaps of a preamble that starts with the first of these samples, as it never is
@@ -1166,7 +1340,6 @@ impl Matcher {
 /// Turns IQ samples into frames. All its memory is reserved at the start.
 pub struct Demodulator {
     config: Config,
-    repairs: Repairs,
     floor: NoiseFloor,
     samples: Box<[u16]>,
     /// The same samples as they came.
@@ -1184,7 +1357,10 @@ pub struct Demodulator {
     bessel: Box<Bessel>,
     reading: Box<Reading>,
     carrier: Box<Carrier>,
+    noise_along: Box<NoiseAlong>,
     counts: Counts,
+    /// Whether something was offered while reading the current frame that was not believed.
+    refused: bool,
 }
 
 /// What came of a place that looked like a preamble.
@@ -1215,7 +1391,6 @@ impl Demodulator {
     /// A demodulator that starts at sample 0.
     pub fn new(config: Config) -> Self {
         Self {
-            repairs: Repairs::new(config.repair),
             config,
             floor: NoiseFloor::new(),
             samples: vec![0; HEAD + BLOCK + TAIL].into_boxed_slice(),
@@ -1230,7 +1405,9 @@ impl Demodulator {
             bessel: Box::new(Bessel::new()),
             reading: Box::new(Reading::new()),
             carrier: Box::new(Carrier::new()),
+            noise_along: Box::new(NoiseAlong::new()),
             counts: Counts::default(),
+            refused: false,
         }
     }
 
@@ -1259,50 +1436,50 @@ impl Demodulator {
 
     /// Takes in the next samples: I and Q in turns, one byte each. They may be cut anywhere.
     ///
-    /// `believe` gets every possible frame and answers whether it believes it. It has to think about
+    /// `judge` gets every possible frame and answers whether it believes it. It has to think about
     /// [`Evidence`]: anything can come as [`Evidence::AddressOnly`], even noise.
-    pub fn push(&mut self, mut iq: &[u8], believe: &mut impl FnMut(&Frame) -> bool) {
+    pub fn push(&mut self, mut iq: &[u8], judge: &mut impl Judge) {
         if let (Some(i), Some((&q, rest))) = (self.half, iq.split_first()) {
             self.half = None;
             iq = rest;
-            self.take_in(&[i, q], believe);
+            self.take_in(&[i, q], judge);
         }
         while iq.len() >= 2 {
             let count = (iq.len() / 2).min(self.samples.len() - self.filled);
             let (now, rest) = iq.split_at(2 * count);
             iq = rest;
-            self.take_in(now, believe);
+            self.take_in(now, judge);
         }
         self.half = iq.first().copied().or(self.half);
     }
 
     /// Takes in whole samples, not more than there is room for, and searches the block when it is full.
-    fn take_in(&mut self, iq: &[u8], believe: &mut impl FnMut(&Frame) -> bool) {
+    fn take_in(&mut self, iq: &[u8], judge: &mut impl Judge) {
         let place = self.filled..self.filled + iq.len() / 2;
         magnitudes(iq, &mut self.samples[place.clone()]);
         self.iq[place.clone()].as_flattened_mut().copy_from_slice(&iq[..2 * place.len()]);
         self.filled = place.end;
         if self.filled == self.samples.len() {
-            self.search(BLOCK, believe);
+            self.search(BLOCK, judge);
             self.advance();
             self.filled -= BLOCK;
         }
     }
 
     /// Reads what is left at the end of a recording and returns the statistics.
-    pub fn finish(mut self, believe: &mut impl FnMut(&Frame) -> bool) -> Counts {
-        self.drain(believe);
+    pub fn finish(mut self, judge: &mut impl Judge) -> Counts {
+        self.drain(judge);
         self.counts
     }
 
     /// Moves the clock on, because so many samples were lost between the last ones and those that come next.
-    pub fn skip(&mut self, samples: u64, believe: &mut impl FnMut(&Frame) -> bool) {
-        self.drain(believe);
+    pub fn skip(&mut self, samples: u64, judge: &mut impl Judge) {
+        self.drain(judge);
         self.position += samples;
     }
 
     /// Reads what is left, as if silence followed.
-    fn drain(&mut self, believe: &mut impl FnMut(&Frame) -> bool) {
+    fn drain(&mut self, judge: &mut impl Judge) {
         let mut left = self.filled - HEAD;
         let end = self.position + left as u64;
         while left > 0 {
@@ -1310,7 +1487,7 @@ impl Demodulator {
             self.samples[HEAD + left..].fill(0);
             self.iq[HEAD + left..].fill([127; 2]);
             let positions = left.min(BLOCK);
-            self.search(positions, believe);
+            self.search(positions, judge);
             self.advance();
             left -= positions;
         }
@@ -1326,7 +1503,7 @@ impl Demodulator {
     }
 
     /// Looks for frames that start in the first `positions` samples of the block.
-    fn search(&mut self, positions: usize, believe: &mut impl FnMut(&Frame) -> bool) {
+    fn search(&mut self, positions: usize, judge: &mut impl Judge) {
         self.counts.samples += positions as u64;
         self.floor.update(&self.samples[HEAD..HEAD + positions]);
         if self.floor.seen == 0 {
@@ -1341,7 +1518,7 @@ impl Demodulator {
                 continue;
             }
             // The data of a frame that could not be read is full of patterns that look like a preamble.
-            let strength = self.preambles.strength(position);
+            let strength = strength(&self.samples[HEAD + position..]);
             if self.spoiled.ticks.contains(&start)
                 && strength < self.spoiled.strength * Spoiled::STRONGER
                 && !has_silent_gaps(&self.samples[HEAD + position..], strength, self.floor.mean)
@@ -1349,7 +1526,7 @@ impl Demodulator {
                 continue;
             }
             self.counts.candidates += 1;
-            match self.receive(HEAD + position, believe) {
+            match self.receive(HEAD + position, judge) {
                 Outcome::Nothing => {}
                 // The next preamble may overlap the end of this frame, but no more than that: data over
                 // data would have destroyed this frame.
@@ -1360,17 +1537,21 @@ impl Demodulator {
     }
 
     /// Reads the frame whose preamble starts in this sample, if there is one and it is believed.
-    fn receive(&mut self, sample: usize, believe: &mut impl FnMut(&Frame) -> bool) -> Outcome {
-        let noise = self.floor.power();
+    fn receive(&mut self, sample: usize, judge: &mut impl Judge) -> Outcome {
+        let around = self.samples[sample - Preambles::BEFORE..][..36].try_into().expect("enough samples around the preamble");
+        let noise = self.floor.power_around(around);
         let Some((tick, levels)) = self.matcher.locate(&self.samples, sample, noise) else {
             return Outcome::Nothing;
         };
         self.counts.read += 1;
-        self.read(tick, &levels, noise, None, believe)
+        self.refused = false;
+        let outcome = self.read(tick, &levels, None, judge);
+        self.counts.refused += u64::from(self.refused && !matches!(outcome, Outcome::Frame(_)));
+        outcome
     }
 
     /// Reads a frame whose start and strength are known. Without a `length` it has to find that out as well.
-    fn read(&mut self, tick: usize, levels: &Levels, noise: f32, length: Option<Length>, believe: &mut impl FnMut(&Frame) -> bool) -> Outcome {
+    fn read(&mut self, tick: usize, levels: &Levels, length: Option<Length>, judge: &mut impl Judge) -> Outcome {
         // First by magnitude alone, which is quick and does for most frames.
         let (samples, reading, bessel) = (&self.samples, &mut self.reading, &*self.bessel);
         let score = |sample: usize, ticks: usize| levels.score(bessel, ticks, samples[sample]);
@@ -1400,7 +1581,6 @@ impl Demodulator {
         if explained(samples, tick, &reading.bytes(bits, end), bits) < EXPLAINED[2] {
             return Outcome::Spoiled(bits);
         }
-        let by_magnitude = reading.best(bits);
 
         let power = |sample: usize| f32::from(samples[sample]).powi(2);
         let first = tick + PREAMBLE;
@@ -1412,25 +1592,36 @@ impl Demodulator {
             length,
             tick: (self.position * SAMPLE as u64 + tick as u64).saturating_sub((HEAD * SAMPLE) as u64),
             signal: range.map(power).sum::<f32>() / count / full,
-            noise: noise / full,
+            noise: self.floor.power() / full,
             evidence: Evidence::Clean,
             doubts: [f32::INFINITY; ADDRESS_BITS],
         };
-        if self.check(&mut frame, end, believe) {
+        if self.check(&mut frame, end, judge) {
             return Outcome::Frame(frame);
+        }
+
+        // Damaged. Now that is known where the pulses are, the rest tells how strong the noise was in each part.
+        let signal = self.noise_along.measure(&self.samples, tick, &frame.bytes, bits, noise_power(self.floor.lowest));
+        let levels_along = self.noise_along.levels(signal);
+        end = self.read_by_magnitude(&levels_along, tick, bits);
+        let by_magnitude = self.reading.best(bits);
+        let bytes = self.reading.bytes(bits, end);
+        if bytes != frame.bytes {
+            frame.bytes = bytes;
+            if self.check(&mut frame, end, judge) {
+                return Outcome::Frame(frame);
+            }
         }
 
         // Then along the carrier, if that explains the samples better.
         for _ in 0..Carrier::ROUNDS {
-            let along = Levels::new(self.carrier.follow(&self.iq, tick, &frame.bytes, bits), noise);
-            let (straight, first) = (&self.carrier.straight, self.carrier.first);
-            let score = |sample: usize, ticks: usize| along.score_along(ticks, straight[sample - first]);
+            let along = self.noise_along.levels(self.carrier.follow(&self.iq, tick, &frame.bytes, bits));
+            let (noise_along, straight, first) = (&self.noise_along, &self.carrier.straight, self.carrier.first);
+            let score = |sample: usize, ticks: usize| along[noise_along.kind(sample)].score_along(ticks, straight[sample - first]);
             self.reading.read(score, tick, 0, bits);
             if self.reading.best(bits) < by_magnitude {
                 // Not one steady carrier. Go back to the magnitudes.
-                let score = |sample: usize, ticks: usize| levels.score(&self.bessel, ticks, self.samples[sample]);
-                self.reading.read(score, tick, 0, bits);
-                end = Reading::end(score, tick, bits);
+                end = self.read_by_magnitude(&levels_along, tick, bits);
                 frame.bytes = self.reading.bytes(bits, end);
                 break;
             }
@@ -1438,52 +1629,75 @@ impl Demodulator {
             let bytes = self.reading.bytes(bits, end);
             if unsure && length == Length::Short && Length::of_format(crc::format(&bytes)) == Length::Long {
                 // The first bit was wrong, there is more to read.
-                return self.read(tick, levels, noise, Some(Length::Long), believe);
+                return self.read(tick, levels, Some(Length::Long), judge);
             }
             if bytes == frame.bytes {
                 break;
             }
             frame.bytes = bytes;
-            if self.check(&mut frame, end, believe) {
+            if self.check(&mut frame, end, judge) {
                 return Outcome::Frame(frame);
             }
         }
 
-        // Damaged. Turn one or two bits around if that makes the parity right.
-        if let Some(repair) = self.repairs.find(crc::residual(frame.bytes()), length) {
-            let doubts = self.reading.doubts(bits, end);
-            let cost = repair.bits().map(|bit| doubts[bit]).sum();
-            if ways_to_repair(doubts, cost) <= MOST_REPAIRS {
-                repair.apply(&mut frame.bytes);
-                frame.evidence = Evidence::Repaired(repair.count() as u8);
-                // Turning a bit of the format around could turn it into one that has no such parity.
-                if crc::check(frame.bytes()) == Parity::Whole && self.offer(&frame, believe) {
-                    return Outcome::Frame(frame);
+        // Still damaged. Turn some of the most doubtful bits around if that makes the parity right.
+        let mut doubts = self.reading.doubts(bits, end);
+        let residual = crc::residual(frame.bytes());
+        if let Some(repair) = crc::repair(residual, &doubts[..bits], &[0], self.config.repair) {
+            let repaired = frame.repaired(&repair, &doubts);
+            // Turning a bit of the format around could turn it into one that has no such parity.
+            if crc::check(repaired.bytes()) == Parity::Whole && self.offer(&repaired, judge) {
+                return Outcome::Frame(repaired);
+            }
+        }
+        // Or so that it leads to an aircraft or a radar that is known. Which of them depends on the format, so that has
+        // to be right.
+        let format = frame.format();
+        if Length::of_format(format) == length {
+            doubts[..FORMAT_BITS].fill(f32::INFINITY);
+            let repair = crc::repair(residual, &doubts[..bits], judge.expected(format), self.config.repair);
+            if let Some(repair) = repair.filter(|repair| repair.doubt <= MOST_DOUBT) {
+                let repaired = frame.repaired(&repair, &doubts);
+                if self.offer(&repaired, judge) {
+                    return Outcome::Frame(repaired);
                 }
             }
         }
         Outcome::Spoiled(bits)
     }
 
+    /// Reads all bits again by magnitude, with the noise as it was along the frame. Returns the end of the reading.
+    fn read_by_magnitude(&mut self, levels: &[Levels; NoiseAlong::KINDS], tick: usize, bits: usize) -> f32 {
+        let score = |sample: usize, ticks: usize| levels[self.noise_along.kind(sample)].score(&self.bessel, ticks, self.samples[sample]);
+        self.reading.read(score, tick, 0, bits);
+        Reading::end(score, tick, bits)
+    }
+
     /// Offers the frame that has just been read if its parity allows that.
-    fn check(&mut self, frame: &mut Frame, end: f32, believe: &mut impl FnMut(&Frame) -> bool) -> bool {
+    fn check(&mut self, frame: &mut Frame, end: f32, judge: &mut impl Judge) -> bool {
         frame.evidence = match crc::check(frame.bytes()) {
             Parity::Whole => Evidence::Clean,
             Parity::Interrogator(code) => Evidence::CleanForRadar(code),
-            Parity::Address(_) => {
+            Parity::Address(address) => {
+                let expected = judge.expected(frame.format());
+                if !expected.is_empty() && expected.binary_search(&address).is_err() {
+                    // An aircraft that is not known, a damaged frame, or noise.
+                    self.refused = true;
+                    return false;
+                }
                 let bits = frame.length.bits();
                 frame.doubts.copy_from_slice(&self.reading.doubts(bits, end)[bits - ADDRESS_BITS..bits]);
                 Evidence::AddressOnly
             }
             Parity::Damaged(_) | Parity::Unsupported => return false,
         };
-        self.offer(frame, believe)
+        self.offer(frame, judge)
     }
 
     /// Asks whether the frame is believed, and counts it.
-    fn offer(&mut self, frame: &Frame, believe: &mut impl FnMut(&Frame) -> bool) -> bool {
-        if !believe(frame) {
-            self.counts.refused += 1;
+    fn offer(&mut self, frame: &Frame, judge: &mut impl Judge) -> bool {
+        if !judge.believe(frame) {
+            self.refused = true;
             return false;
         }
         match frame.evidence {
@@ -1559,7 +1773,7 @@ mod tests {
 
     /// Noise that is always this strong.
     fn steady(mean: f32) -> NoiseFloor {
-        NoiseFloor { mean, usual: mean, ..NoiseFloor::new() }
+        NoiseFloor { mean, usual: mean, lowest: mean, ..NoiseFloor::new() }
     }
 
     /// Compares the quick search with a slow and exact one.
@@ -1643,7 +1857,8 @@ mod tests {
             let best = (0..2).flat_map(|sample| (0..SAMPLE).map(move |phase| (sample, phase))).map(|(sample, phase)| over_preamble(500 + SAMPLE * sample + phase, |sample, ticks| ticks as f32 * f32::from(samples[sample])) / 24.0).fold(0.0, f32::max);
             let [peak] = preambles.peaks[..] else { panic!("phase {phase}: {:?}", preambles.peaks) };
             assert!((99..=100).contains(&(HEAD + peak)), "phase {phase}: {peak}");
-            assert!(preambles.strength(peak) > 0.92 * best, "phase {phase}: {} instead of {best}", preambles.strength(peak));
+            let strength = strength(&samples[HEAD + peak..]);
+            assert!(strength > 0.92 * best, "phase {phase}: {strength} instead of {best}");
         }
     }
 
@@ -1901,20 +2116,158 @@ mod tests {
         assert!(read.iter().any(|frame| matches!(frame.evidence, Evidence::Repaired(_))), "nothing was repaired");
     }
 
-    #[test]
-    fn ways_to_repair_are_counted() {
-        let mut random = Random::new(15);
-        for _ in 0..50 {
-            let doubts: [f32; LONG_BITS] = std::array::from_fn(|_| (30.0 * random.fraction()) as f32);
-            for cost in [0.0, 1.0, 8.0, 25.0, 100.0] {
-                let single = doubts.iter().filter(|&&doubt| doubt <= cost).count();
-                let pairs = (0..LONG_BITS).flat_map(|a| (0..a).map(move |b| (a, b))).filter(|&(a, b)| doubts[a] + doubts[b] <= cost).count();
-                assert_eq!(ways_to_repair(doubts, cost), single + pairs);
+    /// Knows some aircraft and radars, like a receiver that has heard them before.
+    struct Knowing {
+        aircraft: Vec<u32>,
+        radars: Vec<u32>,
+        frames: Vec<Frame>,
+    }
+
+    impl Judge for Knowing {
+        fn believe(&mut self, frame: &Frame) -> bool {
+            let believed = matches!(frame.evidence, Evidence::Clean | Evidence::CleanForRadar(_)) || self.aircraft.contains(&frame.address());
+            if believed {
+                self.frames.push(frame.clone());
+            }
+            believed
+        }
+
+        fn expected(&self, format: u8) -> &[u32] {
+            match format {
+                0 | 4 | 5 | 16 | 20 | 21 => &self.aircraft,
+                11 => &self.radars,
+                _ => &[],
             }
         }
-        // Bits behind the end of a short frame have infinite doubts. They do not count.
-        let doubts = std::array::from_fn(|bit| if bit < 56 { 1.0 } else { f32::INFINITY });
-        assert_eq!(ways_to_repair(doubts, 2.0), 56 + 56 * 55 / 2);
+    }
+
+    /// Replies of these aircraft in all formats that need a known address or radar, 600 samples apart.
+    fn replies(aircraft: &[u32], radar: u32, number: usize, amplitude: f64, random: &mut Random) -> (Vec<Vec<u8>>, Vec<Transmission>) {
+        let sent: Vec<Vec<u8>> = (0..number)
+            .map(|index| {
+                let (format, address) = ([0, 4, 5, 11, 16, 20, 21][index % 7], aircraft[index / 7 % aircraft.len()]);
+                let mut frame: Vec<u8> = (0..Length::of_format(format).bytes()).map(|_| random.bits() as u8).collect();
+                frame[0] = format << 3 | 5;
+                if format == 11 {
+                    frame[1..4].copy_from_slice(&address.to_be_bytes()[1..]);
+                }
+                crc::seal(&mut frame, if format == 11 { radar } else { address });
+                frame
+            })
+            .collect();
+        let transmissions = sent.iter().enumerate().map(|(index, frame)| Transmission { phase: random.fraction(), ..transmission(frame, 600.0 * index as f64 + 100.0 + 50.0 * random.fraction(), amplitude) });
+        let transmissions = transmissions.collect();
+        (sent, transmissions)
+    }
+
+    #[test]
+    fn damaged_replies_of_known_aircraft_are_repaired() {
+        let aircraft = vec![0x3C_4DD2, 0x40_621D, 0x4C_A2BF];
+        let mut random = Random::new(32);
+        let mut receiver = Receiver::new(Filter::Steep, 5.0, 33);
+        let (sent, transmissions) = replies(&aircraft, 0x16, 420, receiver.amplitude(8.5), &mut random);
+        let recording = receiver.record(&transmissions, 600 * 420 + 400);
+        let read = |radars: Vec<u32>, config: Config| {
+            let mut judge = Knowing { aircraft: aircraft.clone(), radars, frames: Vec::new() };
+            let mut demodulator = Demodulator::new(config);
+            demodulator.push(&recording, &mut judge);
+            let counts = demodulator.finish(&mut judge);
+            for frame in &judge.frames {
+                // Nothing protects the code of the radar in a format 11 without repairs: a wrong bit makes another one.
+                let length = if matches!(frame.evidence, Evidence::CleanForRadar(_)) { 4 } else { frame.bytes().len() };
+                assert!(sent.iter().any(|sent| sent.starts_with(&frame.bytes()[..length])), "{:02X?} was not sent, {:?}", frame.bytes(), frame.evidence);
+            }
+            assert_eq!(counts.clean + counts.address_only + counts.repaired.iter().sum::<u64>(), judge.frames.len() as u64);
+            (judge.frames.len(), judge.frames.iter().filter(|frame| matches!(frame.evidence, Evidence::Repaired(_))).count())
+        };
+        let (without, none) = read(vec![0x16], Config { repair: 0, ..Config::default() });
+        let (with, repaired) = read(vec![0x16], Config::default());
+        assert_eq!(none, 0);
+        assert!(repaired >= 25 && with >= without + 25, "{with} instead of {without}, {repaired} of them repaired");
+    }
+
+    #[test]
+    fn clear_frames_are_not_bent_to_known_addresses() {
+        // Aircraft that nobody knows yet. Their addresses differ in one to three bits from one that is known.
+        let known = 0x40_621D;
+        let mut random = Random::new(34);
+        let strangers: Vec<u32> = (0..60).map(|index| (0..1 + index % 3).fold(known, |address, _| address ^ 1 << (random.bits() % 24))).filter(|&address| address != known).collect();
+        let mut receiver = Receiver::new(Filter::Steep, 4.0, 35);
+        let (_, transmissions) = replies(&strangers, 0, 420, receiver.amplitude(18.0), &mut random);
+        let mut judge = Knowing { aircraft: vec![known], radars: vec![5], frames: Vec::new() };
+        let mut demodulator = Demodulator::new(Config::default());
+        demodulator.push(&receiver.record(&transmissions, 600 * 420 + 400), &mut judge);
+        demodulator.finish(&mut judge);
+        // Those of format 11 prove themselves.
+        assert!(judge.frames.len() >= 58);
+        for frame in &judge.frames {
+            assert!(frame.format() == 11 && frame.address() != known, "{:02X?} {:?}", frame.bytes(), frame.evidence);
+        }
+    }
+
+    #[test]
+    fn noise_is_measured_along_a_frame() {
+        // In the middle of the frame, the noise gets three times stronger.
+        let (start, middle) = (100, 253);
+        let sent = transmission(&SQUITTER, start as f64, 30.0);
+        let [mut recording, loud] = [(3.0, 40), (9.0, 41)].map(|(noise, seed)| Receiver::new(Filter::Mean, noise, seed).record(std::slice::from_ref(&sent), 600));
+        recording[2 * middle..].copy_from_slice(&loud[2 * middle..]);
+        let mut samples = vec![0; 600];
+        magnitudes(&recording, &mut samples);
+        let power = |noise: f32| 2.0 * (noise * noise + 1.0 / 12.0) * (2.0 * UNIT).powi(2);
+        let mut along = NoiseAlong::new();
+        let signal = along.measure(&samples, SAMPLE * start, &SQUITTER, LONG_BITS, power(1.5));
+        assert!((signal / (60.0 * UNIT).powi(2) - 1.0).abs() < 0.15, "{signal}");
+        let mean = |samples: std::ops::Range<usize>| samples.clone().map(|sample| along.power(along.kind(sample))).sum::<f32>() / samples.len() as f32;
+        let (before, after) = (mean(start..middle - 12), mean(middle + 12..start + 288));
+        // The mean of the whole frame has a share in both.
+        let whole = NoiseAlong::WHOLE / ((2 * NoiseAlong::REACH + 1) as f32 + NoiseAlong::WHOLE);
+        let expected = [3.0, 9.0].map(|noise| (1.0 - whole) * power(noise) + whole * (power(3.0) + power(9.0)) / 2.0);
+        assert!((before / expected[0] - 1.0).abs() < 0.2 && (after / expected[1] - 1.0).abs() < 0.2, "{before} and {after}, not {expected:?}");
+        // Every kind that occurs has its levels, and nothing is weaker than the lowest noise.
+        let levels = along.levels(signal);
+        assert!((start..start + 288).all(|sample| levels[along.kind(sample)].gain[SAMPLE] > 0.0));
+        along.measure(&samples, SAMPLE * start, &SQUITTER, LONG_BITS, power(100.0));
+        assert_eq!((along.occur, along.kind(150)), (1, 0));
+    }
+
+    /// Reads frames in short pauses of strong noise. They are weaker than that noise, but clear in the pause.
+    #[test]
+    fn frames_in_the_pauses_of_noise_are_read() {
+        const PERIOD: usize = 3600;
+        let mut quiet = Receiver::new(Filter::Steep, 3.0, 36);
+        let mut random = Random::new(37);
+        let amplitude = quiet.amplitude(14.0);
+        let transmissions: Vec<_> = (10..110).map(|index| Transmission { phase: random.fraction(), ..transmission(&SQUITTER, (PERIOD * index + 3030) as f64 + random.fraction(), amplitude) }).collect();
+        let mut recording = quiet.record(&transmissions, 110 * PERIOD);
+        let loud = Receiver::new(Filter::Steep, 18.0, 38).record(&[], 110 * PERIOD);
+        // Quiet at first, but then only a tenth of the time.
+        for (sample, (pair, other)) in recording.chunks_exact_mut(2).zip(loud.chunks_exact(2)).enumerate() {
+            if sample >= 10 * PERIOD && !(3000..3360).contains(&(sample % PERIOD)) {
+                pair.copy_from_slice(other);
+            }
+        }
+        let frames = decode(&recording, 0x40621D);
+        assert!(frames.iter().all(|frame| frame.bytes() == SQUITTER));
+        assert!(frames.len() >= 85, "only {} of 100", frames.len());
+    }
+
+    /// Strong frames that begin while another one is on the air which is strong as well.
+    #[test]
+    fn strong_frames_are_read_over_others() {
+        let mut random = Random::new(39);
+        let mut other = SQUITTER.to_vec();
+        other[5] ^= 0xFF;
+        crc::seal(&mut other, 0);
+        let mut read = 0;
+        for round in 0..100 {
+            let start = 300.0 + random.fraction();
+            let under = Transmission { phase: random.fraction(), ..transmission(&other, start - 40.0 - 180.0 * random.fraction(), 36.0) };
+            let over = Transmission { phase: random.fraction(), ..transmission(&SQUITTER, start, 120.0) };
+            let frames = decode(&Receiver::new(Filter::Steep, 2.0, 100 + round).record(&[under, over], 1200), 0x40621D);
+            read += usize::from(frames.iter().any(|frame| frame.bytes() == SQUITTER));
+        }
+        assert!(read >= 95, "only {read} of 100");
     }
 
     #[test]
@@ -2075,7 +2428,6 @@ mod tests {
         let (mut reading, mut carrier) = (Reading::new(), Carrier::new());
         let mut matcher = Matcher::new();
         let (tick, levels) = matcher.locate(&samples, 20, noise).expect("the frame");
-        let repairs = Repairs::new(2);
         // Computing time of this thread alone, so that other programs do not disturb much.
         let clock = || std::fs::read_to_string("/proc/thread-self/schedstat").unwrap().split(' ').next().unwrap().parse::<u64>().unwrap();
         let measure = |name: &str, per: f64, unit: &str, run: &mut dyn FnMut()| {
@@ -2099,7 +2451,7 @@ mod tests {
         let from = |sample: usize| Preambles::from(&preambles.coarse, sample);
         measure("- pulses", block, "per sample", &mut || Preambles::pulses(black_box(&mut parts.found), black_box([0, 1, 2, 3, 4, 8, 9, 10, 11, 12].map(from))));
         let parts_of = |sample: usize| Preambles::block(&preambles.coarse, sample);
-        measure("- marks", block, "per sample", &mut || Preambles::mark(black_box(&mut parts.marks), &preambles.found, black_box([30, 25]), [4, 14].map(parts_of), [20, 36].map(parts_of), parts_of(17)));
+        measure("- marks", block, "per sample", &mut || Preambles::mark(black_box(&mut parts.marks), &preambles.found, black_box([[30, 25], [20, 17]]), [4, 14].map(parts_of), [20, 36].map(parts_of), parts_of(17)));
         measure("noise floor", block, "per sample", &mut || other_floor.update(black_box(&samples[..BLOCK])));
         measure("locate, a frame", 1.0, "each", &mut || { let _ = black_box(matcher.locate(&samples, 20, noise).map(|found| found.0)); });
         measure("locate, only noise", 1.0, "each", &mut || { let _ = black_box(matcher.locate(&samples, 700, noise).map(|found| found.0)); });
@@ -2118,7 +2470,16 @@ mod tests {
         measure("follow the carrier", 1.0, "each", &mut || { let _ = black_box(carrier.follow(&iq, tick, &bytes, 112)); });
         let along = |sample: usize, ticks: usize| levels.score_along(ticks, carrier.straight[sample - carrier.first]);
         measure("read 112 bits along the carrier", 1.0, "each", &mut || reading.read(along, black_box(tick), 0, 112));
-        measure("find a repair", 1.0, "each", &mut || { let _ = black_box(repairs.find(black_box(0x123456), Length::Long)); });
+        let mut noise_along = NoiseAlong::new();
+        measure("noise along a frame", 1.0, "each", &mut || { let _ = black_box(&mut noise_along).measure(&samples, tick, &bytes, 112, noise); });
+        measure("levels for it", 1.0, "each", &mut || { let _ = black_box(noise_along.levels(black_box(1e7))); });
+        let levels_along = noise_along.levels(1e7);
+        let score = |sample: usize, ticks: usize| levels_along[noise_along.kind(sample)].score(bessel, ticks, samples[sample]);
+        measure("read 112 bits with that noise", 1.0, "each", &mut || reading.read(score, black_box(tick), 0, 112));
+        let doubts = reading.doubts(112, 0.0);
+        measure("look for a repair", 1.0, "each", &mut || { let _ = black_box(crc::repair(black_box(0x123456), &doubts, &[0], 3)); });
+        let known: Vec<u32> = (0..50).map(|index| 0x40_0000 + 0x1234 * index).collect();
+        measure("the same with 50 aircraft", 1.0, "each", &mut || { let _ = black_box(crc::repair(black_box(0x123456), &doubts, &known, 3)); });
         measure("parity", 1.0, "each", &mut || { let _ = black_box(crc::check(black_box(&bytes))); });
     }
 

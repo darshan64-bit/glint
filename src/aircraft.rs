@@ -589,7 +589,7 @@ impl Tracker {
             return None;
         }
         let report = Report::read(frame.bytes());
-        if frame.evidence == Evidence::AddressOnly && self.is_mistaken(frame, &report) {
+        if frame.has_address_in_parity() && self.is_mistaken(frame, &report) {
             self.counts.mistaken += 1;
             return None;
         }
@@ -639,6 +639,10 @@ impl Tracker {
         let own = agrees(frame.address());
         if own == Some(true) {
             return false;
+        }
+        // Without a single wrong bit, an aircraft may surprise. But a repair that leads to a contradiction is wrong.
+        if own == Some(false) && matches!(frame.evidence, Evidence::Repaired(_)) {
+            return true;
         }
         let [other_fits, undecided, unknown] = Self::DOUBTS;
         self.addresses.any_similar(frame.address(), frame.tick, |address| {
@@ -759,6 +763,12 @@ mod tests {
             self.tracker.receive(&Frame::doubtful(bytes, self.tick(), doubts))
         }
 
+        /// The same frame, but it had to be repaired.
+        fn repaired(&mut self, bytes: &[u8]) -> Option<Message> {
+            self.now += 0.5;
+            self.tracker.receive(&Frame::invented(bytes, self.tick(), Evidence::Repaired(1)))
+        }
+
         fn fly(&mut self, address: u32, latitude: f64, longitude: f64, feet: i32) {
             for odd in [false, true] {
                 self.squitter(address, frames::airborne(Place { latitude, longitude }, feet, odd));
@@ -816,6 +826,20 @@ mod tests {
         assert_eq!(scene.doubtful(&frames::squawk_reply(A, 0x2000), 1, 9.5), None);
         // Another address that is not on the air is no alternative.
         assert!(scene.doubtful(&frames::altitude_reply(B, 38_000), 2, 0.1).is_some());
+    }
+
+    #[test]
+    fn a_repair_must_not_lead_to_a_contradiction() {
+        let mut scene = Scene::new();
+        scene.fly(A, 52.0, 1.0, 40_000);
+        assert!(scene.repaired(&frames::altitude_reply(A, 40_100)).is_some());
+        assert_eq!((scene.repaired(&frames::altitude_reply(A, 20_000)), scene.tracker.counts.mistaken), (None, 1));
+        // As long as the squawk is not known, there is nothing to contradict.
+        assert!(scene.repaired(&frames::squawk_reply(A, 0x1000)).is_some());
+        assert_eq!(scene.repaired(&frames::squawk_reply(A, 0x2000)), None);
+        // An aircraft that is not known.
+        assert_eq!(scene.repaired(&frames::altitude_reply(B, 40_000)), None);
+        assert_eq!(scene.aircraft(A).altitude.last(), Some(40_100));
     }
 
     #[test]

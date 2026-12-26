@@ -89,7 +89,7 @@ fn mistakes_are_explained() {
         (&["--iq-file", "/no/such/file"][..], "/no/such/file"),
         (&["--iq-file"], "needs a value"),
         (&["--stats"], "--iq-file"),
-        (&["--iq-file", "-", "--fix", "3"], "0, 1 or 2"),
+        (&["--iq-file", "-", "--fix", "4"], "0, 1, 2 or 3"),
         (&["--loud"], "unknown option --loud"),
         (&["--iq-file", "-", "--write-json", "/proc/nowhere"], "cannot write to /proc/nowhere"),
     ] {

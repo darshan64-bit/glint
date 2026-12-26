@@ -8,7 +8,7 @@
 
 use glint::aircraft::Tracker;
 use glint::config::{Config, Input, HELP};
-use glint::dsp::{Counts, Demodulator, Evidence, Frame, CLOCK_RATE, SAMPLE_RATE};
+use glint::dsp::{Counts, Demodulator, Evidence, Frame, Judge, CLOCK_RATE, SAMPLE_RATE};
 use glint::identity::Standing;
 use glint::json;
 use glint::net::Network;
@@ -139,6 +139,28 @@ impl Every {
     }
 }
 
+impl Judge for Station {
+    /// Decides whether to believe a frame, and passes it on.
+    fn believe(&mut self, frame: &Frame) -> bool {
+        let Some(message) = self.tracker.receive(frame) else {
+            self.held_back += u64::from(matches!(frame.evidence, Evidence::Repaired(_)) && !frame.has_address_in_parity());
+            return false;
+        };
+        self.statistics.current.signal(frame.signal);
+        self.heard.signal(frame.signal);
+        let received = UNIX_EPOCH + Duration::from_secs_f64(self.clock.time(frame.timestamp()).max(0.0));
+        self.network.send(frame, &message, received);
+        if let Some(printer) = &mut self.printer {
+            printer.print(frame);
+        }
+        true
+    }
+
+    fn expected(&self, format: u8) -> &[u32] {
+        self.tracker.addresses().expected(format)
+    }
+}
+
 /// Everything that happens with a message after it was read.
 struct Station {
     clock: Clock,
@@ -195,22 +217,6 @@ impl Station {
             report: Every { next: 10 * SECOND },
             minute: Every { next: 60 * SECOND },
         })
-    }
-
-    /// Decides whether to believe a frame, and passes it on.
-    fn take(&mut self, frame: &Frame) -> bool {
-        let Some(message) = self.tracker.receive(frame) else {
-            self.held_back += u64::from(matches!(frame.evidence, Evidence::Repaired(_)));
-            return false;
-        };
-        self.statistics.current.signal(frame.signal);
-        self.heard.signal(frame.signal);
-        let received = UNIX_EPOCH + Duration::from_secs_f64(self.clock.time(frame.timestamp()).max(0.0));
-        self.network.send(frame, &message, received);
-        if let Some(printer) = &mut self.printer {
-            printer.print(frame);
-        }
-        true
     }
 
     /// Does what is due after a block of samples. `counts` is the work of the demodulator, `tick` the end of the block.
@@ -306,7 +312,7 @@ impl Station {
         eprintln!("{} places looked like a preamble, {} were read to the end", counts.candidates, counts.read);
         eprintln!("{} frames without an error", counts.clean);
         eprintln!("{} frames with the address in the parity, from known aircraft", counts.address_only);
-        eprintln!("{} frames with 1 repaired bit, {} with 2", counts.repaired[0], counts.repaired[1]);
+        eprintln!("{} frames with 1 repaired bit, {} with 2, {} with 3", counts.repaired[0], counts.repaired[1], counts.repaired[2]);
         eprintln!("{} repaired frames held back, because no clean frame proves their address", self.held_back);
         eprintln!("{} frames held back, because they are rather from an aircraft with a similar address", total.tracked.mistaken);
         let addresses = self.tracker.addresses();
@@ -344,7 +350,7 @@ fn replay(mut input: impl Read, config: &Config, throttled: bool, station: &mut 
     loop {
         match input.read(&mut buffer) {
             Ok(0) => break,
-            Ok(count) => demodulator.push(&buffer[..count], &mut |frame| station.take(frame)),
+            Ok(count) => demodulator.push(&buffer[..count], station),
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
@@ -356,7 +362,7 @@ fn replay(mut input: impl Read, config: &Config, throttled: bool, station: &mut 
         station.work(demodulator.counts(), tick, None)?;
     }
     let tick = demodulator.clock();
-    let counts = demodulator.finish(&mut |frame| station.take(frame));
+    let counts = demodulator.finish(station);
     station.finish(counts, tick)?;
     if config.stats {
         station.tell(tick);
@@ -376,11 +382,11 @@ fn receive(mut radio: Radio, config: &Config, station: &mut Station) -> io::Resu
             continue;
         };
         if block.lost + block.dropped > 0 {
-            demodulator.skip(block.lost + block.dropped, &mut |frame| station.take(frame));
+            demodulator.skip(block.lost + block.dropped, station);
             station.statistics.current.lost += block.lost;
             station.statistics.current.dropped += block.dropped;
         }
-        demodulator.push(&block.samples, &mut |frame| station.take(frame));
+        demodulator.push(&block.samples, station);
         radio.done(block);
         station.clock.compare(demodulator.clock(), Clock::now());
         station.statistics.current.noise(demodulator.take_power());

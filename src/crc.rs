@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 darshan64-bit
 // SPDX-License-Identifier: MIT
 
-//! Parity of Mode S frames: the 24-bit CRC, and the repair of one or two wrong bits.
+//! Parity of Mode S frames: the 24-bit CRC, and the repair of up to three wrong bits.
 //!
 //! Every frame ends with 24 parity bits: the remainder of a polynomial division of all bits before
 //! them, XORed with a value that depends on the format. Calculating the remainder again and XORing
@@ -18,12 +18,15 @@
 //!
 //! # What a repair is worth
 //!
-//! The code has a minimum distance of 6. Every pattern of one or two wrong bits in a long frame
-//! leaves its own residual, and three wrong bits never look like one or two (the tests below try
-//! all of them). But one or two wrong bits explain 6,328 of the 16,777,216 possible residuals, so
-//! one random frame in 2,651 can be "repaired" into something that looks right. A decoder looks at
-//! thousands of candidates per second. That is why [`Repairs`] only names the bits: whether to
-//! believe it is up to the caller, and a repaired frame never proves an address.
+//! Every wrong bit changes the residual in its own way, and several of them leave the XOR of what each one leaves.
+//! So a damaged frame can be repaired by looking for the bits that turn its residual into one that is right. The
+//! code has a minimum distance of 6: one or two wrong bits are never mistaken for others, however they lie.
+//!
+//! But with three bits to choose there is a way to "repair" one of 72 random frames, and a decoder looks at
+//! thousands of candidates per second. What helps is that the receiver knows how clearly it has heard each bit.
+//! [`repair`] only tries the most doubtful ones, and fewer the more residuals would be right. That leaves one of
+//! 50,000 random frames. And whether to believe the result is still up to the caller: a repaired frame never
+//! proves an address.
 
 /// The Mode S generator polynomial (ICAO Annex 10, Volume IV) without its leading `x^24`.
 pub const GENERATOR: u32 = 0xFF_F409;
@@ -125,7 +128,7 @@ pub enum Parity {
     Interrogator(u8),
     /// DF 0, 4, 5, 16, 20 or 21, which leads to this address. Proves nothing by itself.
     Address(u32),
-    /// DF 11, 17 or 18 with wrong bits. Holds the residual, for [`Repairs::find`].
+    /// DF 11, 17 or 18 with wrong bits. Holds the residual, for [`repair`].
     Damaged(u32),
     /// A format this decoder has no parity rule for.
     Unsupported,
@@ -147,79 +150,136 @@ pub fn check(frame: &[u8]) -> Parity {
     }
 }
 
-/// One or two wrong bits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The residual that each single wrong bit leaves in a long frame. The bits of a short frame behave like the last 56.
+const TRACES: [u32; LONG_BITS] = {
+    let (mut traces, mut bit, mut trace) = ([0; LONG_BITS], LONG_BITS, 1);
+    while bit > 0 {
+        bit -= 1;
+        traces[bit] = trace;
+        trace = if trace & 0x80_0000 != 0 { trace << 1 ^ GENERATOR } else { trace << 1 } & MASK;
+    }
+    traces
+};
+
+/// Up to so many wrong bits can be repaired.
+pub const MOST_REPAIRED: usize = 3;
+
+/// The wrong bits of a frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Repair {
-    first: u8,
-    second: Option<u8>,
+    bits: [u8; MOST_REPAIRED],
+    count: usize,
+    /// How doubtful these bits are in all.
+    pub doubt: f32,
 }
 
 impl Repair {
-    /// How many bits are wrong, 1 or 2.
-    pub fn count(self) -> usize {
-        1 + usize::from(self.second.is_some())
+    /// How many bits are wrong.
+    pub fn count(&self) -> usize {
+        self.count
     }
 
     /// Positions of the wrong bits.
-    pub fn bits(self) -> impl Iterator<Item = usize> {
-        std::iter::once(self.first).chain(self.second).map(usize::from)
+    pub fn bits(&self) -> impl Iterator<Item = usize> + '_ {
+        self.bits[..self.count].iter().map(|&bit| usize::from(bit))
     }
 
     /// Turns the wrong bits around.
-    pub fn apply(self, frame: &mut [u8]) {
+    pub fn apply(&self, frame: &mut [u8]) {
         for bit in self.bits() {
             frame[bit / 8] ^= 0x80 >> (bit % 8);
         }
     }
 }
 
-/// Every residual that one or two wrong bits can leave, and the bits that leave it.
+/// So many sets of bits may be more likely than the one that is chosen, or as likely, if one residual is right. If
+/// several are right, the chance of a mistake grows, so it is divided by their number. This way 336 of 2^24 random
+/// frames are repaired by mistake.
+const TRIES: usize = 3 * LONG_BITS;
+/// Never more bits than that are taken into account.
+const DOUBTFUL: usize = 16;
+
+/// Looks for the most likely one, two or three wrong bits that explain why the residual of a frame is not right.
 ///
-/// One table serves both lengths: a short frame behaves like the last 56 bits of a long one. With
-/// two bits it holds 6,328 entries in 51 kB.
-pub struct Repairs {
-    /// Sorted: residual (24 bits), first bit (7 bits), second bit or [`NO_BIT`] (7 bits).
-    entries: Box<[u64]>,
-}
+/// `doubts` holds for every bit of the frame how much less likely it is the other way round, as a logarithm: small
+/// for a doubtful bit, infinite for one that must stay as it is. `right` holds all residuals that would be right, in
+/// ascending order: 0, or the codes of known radars, or the addresses of known aircraft. Up to `most` bits are
+/// turned around.
+pub fn repair(residual: u32, doubts: &[f32], right: &[u32], most: usize) -> Option<Repair> {
+    let tries = TRIES.checked_div(right.len())?;
+    let most = most.min(MOST_REPAIRED);
+    if tries == 0 || most == 0 {
+        return None;
+    }
+    // Among the most doubtful bits, enough of them for twice as many sets: the order depends on the doubts.
+    let sets = |bits: usize| bits + bits * (bits - 1) / 2 + bits * (bits - 1) * (bits - 2) / 6;
+    let count = (2..DOUBTFUL).find(|&bits| sets(bits) >= 2 * tries).unwrap_or(DOUBTFUL);
+    let mut worst = [(f32::INFINITY, 0); DOUBTFUL];
+    for (bit, &doubt) in doubts.iter().enumerate() {
+        if doubt < worst[count - 1].0 {
+            let place = worst[..count].partition_point(|other| other.0 <= doubt);
+            worst.copy_within(place..count - 1, place + 1);
+            worst[place] = (doubt, bit);
+        }
+    }
+    let worst = &worst[..worst.partition_point(|bit| bit.0 < f32::INFINITY)];
+    let traces = worst.iter().map(|&(_, bit)| TRACES[LONG_BITS - doubts.len() + bit]);
+    let mut trace = [0; DOUBTFUL];
+    trace.iter_mut().zip(traces).for_each(|(trace, one)| *trace = one);
+    let trace = &trace[..worst.len()];
 
-const NO_BIT: u64 = 127;
-
-impl Repairs {
-    /// Builds the table for up to `most` wrong bits. More than two are not supported, 0 turns repair off.
-    pub fn new(most: usize) -> Self {
-        // One wrong bit leaves the remainder of a frame in which only this bit is set.
-        let single: [u32; LONG_BITS] = std::array::from_fn(|bit| {
-            let mut frame = [0; LONG_BITS / 8];
-            frame[bit / 8] = 0x80 >> (bit % 8);
-            residual(&frame)
-        });
-        let entry = |residual: u32, first: usize, second: u64| u64::from(residual) << 14 | (first as u64) << 7 | second;
-        let mut entries = Vec::with_capacity(LONG_BITS * (LONG_BITS + 1) / 2);
-        for first in 0..LONG_BITS {
-            if most >= 1 {
-                entries.push(entry(single[first], first, NO_BIT));
+    // Nearly all residuals are sorted out by their last six bits.
+    let filter = right.iter().fold(0_u64, |filter, value| filter | 1 << (value & 63));
+    let is_right = |residual: u32| filter >> (residual & 63) & 1 == 1 && right.binary_search(&residual).is_ok();
+    let mut best = Repair { bits: [0; MOST_REPAIRED], count: 0, doubt: f32::INFINITY };
+    let mut consider = |places: &[usize]| {
+        let doubt = places.iter().map(|&place| worst[place].0).sum();
+        if doubt < best.doubt {
+            (best.count, best.doubt) = (places.len(), doubt);
+            best.bits.iter_mut().zip(places).for_each(|(bit, &place)| *bit = worst[place].1 as u8);
+        }
+    };
+    for (a, one) in trace.iter().enumerate() {
+        let residual = residual ^ one;
+        if is_right(residual) {
+            consider(&[a]);
+        }
+        for (b, two) in trace.iter().enumerate().skip(a + 1).take(if most >= 2 { DOUBTFUL } else { 0 }) {
+            let residual = residual ^ two;
+            if is_right(residual) {
+                consider(&[a, b]);
             }
-            if most >= 2 {
-                entries.extend((first + 1..LONG_BITS).map(|second| entry(single[first] ^ single[second], first, second as u64)));
+            for (c, three) in trace.iter().enumerate().skip(b + 1).take(if most >= 3 { DOUBTFUL } else { 0 }) {
+                if is_right(residual ^ three) {
+                    consider(&[a, b, c]);
+                }
             }
         }
-        entries.sort_unstable();
-        Self { entries: entries.into_boxed_slice() }
     }
+    (best.count > 0 && ways(doubts, best.doubt, most, tries) <= tries).then_some(best)
+}
 
-    /// The one or two bits that explain a residual, if there are any.
-    ///
-    /// Only for formats whose residual should be 0. For DF 11 that means assuming that no radar asked.
-    pub fn find(&self, residual: u32, length: Length) -> Option<Repair> {
-        let at = self.entries.partition_point(|entry| entry >> 14 < u64::from(residual));
-        let entry = *self.entries.get(at).filter(|entry| *entry >> 14 == u64::from(residual))?;
-        let before = (LONG_BITS - length.bits()) as u8;
-        let second = entry & 127;
-        Some(Repair {
-            first: ((entry >> 7 & 127) as u8).checked_sub(before)?,
-            second: (second != NO_BIT).then_some((second as u8).wrapping_sub(before)),
-        })
+/// In how many ways up to `most` bits can be turned around for no more doubt than `doubt`. Does not count far beyond
+/// `enough`.
+fn ways(doubts: &[f32], doubt: f32, most: usize, enough: usize) -> usize {
+    let mut sorted = [f32::INFINITY; LONG_BITS];
+    sorted[..doubts.len()].copy_from_slice(doubts);
+    sorted.sort_unstable_by(f32::total_cmp);
+    let up_to = |from: usize, doubt: f32| sorted[from..].partition_point(|&other| other <= doubt);
+    let single = up_to(0, doubt);
+    let mut count = single;
+    for a in 0..if most >= 2 { single } else { 0 } {
+        let left = doubt - sorted[a];
+        let pairs = up_to(a + 1, left);
+        count += pairs;
+        if most >= 3 {
+            count += (a + 1..=a + pairs).map(|b| up_to(b + 1, left - sorted[b])).sum::<usize>();
+        }
+        if count > enough {
+            break;
+        }
     }
+    count
 }
 
 #[cfg(test)]
@@ -318,93 +378,152 @@ mod tests {
         assert_eq!(check(&[]), Parity::Unsupported);
     }
 
-    /// Damages every one and every two bits of a frame and expects the original back.
-    fn repairs_everything_up_to_two_bits(hex: &str) {
-        let original = frame(hex);
-        let bits = original.len() * 8;
-        let length = if bits == LONG_BITS { Length::Long } else { Length::Short };
-        let repairs = Repairs::new(2);
-        let mut tried = 0;
-        for first in 0..bits {
-            for second in first..bits {
-                let mut damaged = original.clone();
-                damaged[first / 8] ^= 0x80 >> (first % 8);
-                if second != first {
-                    damaged[second / 8] ^= 0x80 >> (second % 8);
-                }
-                let repair = repairs.find(residual(&damaged), length).expect("a repair");
-                assert_eq!(repair.count(), if first == second { 1 } else { 2 });
-                repair.apply(&mut damaged);
-                assert_eq!(damaged, original, "bits {first} and {second}");
-                tried += 1;
-            }
-        }
-        assert_eq!(tried, bits * (bits + 1) / 2);
+    /// Doubts of a frame in which these bits are the most doubtful ones, by a lot, and the others all different.
+    fn doubts(length: usize, wrong: &[usize]) -> Vec<f32> {
+        (0..length).map(|bit| if wrong.contains(&bit) { 1.0 + bit as f32 / 1000.0 } else { 20.0 + bit as f32 / 10.0 }).collect()
+    }
+
+    fn turn_around(frame: &mut [u8], bits: &[usize]) {
+        bits.iter().for_each(|&bit| frame[bit / 8] ^= 0x80 >> (bit % 8));
     }
 
     #[test]
-    fn every_one_and_two_bit_error_of_a_long_frame_is_repaired() {
-        repairs_everything_up_to_two_bits("8D40621D58C382D690C8AC2863A7");
-    }
-
-    #[test]
-    fn every_one_and_two_bit_error_of_a_short_frame_is_repaired() {
-        let mut squitter = frame("5D484FDEA248F5");
-        seal(&mut squitter, 0);
-        let hex: String = squitter.iter().map(|byte| format!("{byte:02X}")).collect();
-        repairs_everything_up_to_two_bits(&hex);
-    }
-
-    #[test]
-    fn three_wrong_bits_are_never_taken_for_less() {
-        let repairs = Repairs::new(2);
-        let single: Vec<u32> = (0..LONG_BITS)
-            .map(|bit| {
-                let mut frame = [0; 14];
-                frame[bit / 8] = 0x80 >> (bit % 8);
-                residual(&frame)
-            })
-            .collect();
-        for a in 0..LONG_BITS {
-            for b in a + 1..LONG_BITS {
-                for c in b + 1..LONG_BITS {
-                    assert_eq!(repairs.find(single[a] ^ single[b] ^ single[c], Length::Long), None, "bits {a}, {b}, {c}");
+    fn every_pattern_of_up_to_three_wrong_bits_is_repaired() {
+        let mut short = frame("5D484FDEA248F5");
+        seal(&mut short, 0);
+        for original in [frame("8D40621D58C382D690C8AC2863A7"), short] {
+            let bits = 8 * original.len();
+            let mut tried = 0;
+            for a in 0..bits {
+                for b in a..bits {
+                    // Three bits only in some of the many ways.
+                    for c in std::iter::once(b).chain((b + 1..bits).step_by(17).filter(|_| b > a)) {
+                        let mut wrong = vec![a, b, c];
+                        wrong.dedup();
+                        let mut damaged = original.clone();
+                        turn_around(&mut damaged, &wrong);
+                        let repair = repair(residual(&damaged), &doubts(bits, &wrong), &[0], 3).expect("a repair");
+                        assert_eq!((repair.count(), repair.bits().collect::<Vec<_>>()), (wrong.len(), wrong));
+                        repair.apply(&mut damaged);
+                        assert_eq!(damaged, original);
+                        tried += 1;
+                    }
                 }
             }
+            assert!(tried > bits * (bits + 1) / 2);
         }
     }
 
     #[test]
-    fn repair_is_no_proof() {
-        // Random frames: 6,328 of 2^24 residuals have a "repair", one in 2,651.
-        let repairs = Repairs::new(2);
+    fn one_or_two_wrong_bits_are_never_taken_for_others() {
+        // The residuals of one and two wrong bits all differ, and those of three differ from all of them.
+        let mut seen: Vec<u32> = TRACES.to_vec();
+        seen.extend((0..LONG_BITS).flat_map(|a| (0..a).map(move |b| TRACES[a] ^ TRACES[b])));
+        seen.sort_unstable();
+        assert_eq!(seen.len(), 6_328);
+        assert!(seen.windows(2).all(|two| two[0] < two[1]) && seen[0] > 0);
+        for (a, b, c) in (0..LONG_BITS).flat_map(|a| (0..a).flat_map(move |b| (0..b).map(move |c| (a, b, c)))) {
+            assert!(seen.binary_search(&(TRACES[a] ^ TRACES[b] ^ TRACES[c])).is_err(), "bits {a}, {b}, {c}");
+        }
+    }
+
+    #[test]
+    fn a_repair_may_lead_to_an_address() {
+        // Surveillance replies of an aircraft that is known, with one to three wrong bits.
+        let mut random = crate::synth::Random::new(3);
+        let mut known: Vec<u32> = (0..20).map(|_| random.bits() as u32 & MASK).collect();
+        known.sort_unstable();
+        for round in 0..2000 {
+            let mut original = vec![0; if round % 2 == 0 { 7 } else { 14 }];
+            original.fill_with(|| random.bits() as u8);
+            seal(&mut original, known[round % 20]);
+            let mut damaged = original.clone();
+            let mut wrong: Vec<usize> = (0..1 + round % 3).map(|_| random.bits() as usize % (8 * original.len())).collect();
+            wrong.sort_unstable();
+            wrong.dedup();
+            turn_around(&mut damaged, &wrong);
+            let doubts = doubts(8 * original.len(), &wrong);
+            repair(residual(&damaged), &doubts, &known, 3).expect("a repair").apply(&mut damaged);
+            assert_eq!(damaged, original, "bits {wrong:?}");
+            // An address that is not known does not help, and nothing helps if too many are known.
+            turn_around(&mut damaged, &wrong);
+            assert_eq!(repair(residual(&damaged), &doubts, &[1, 2, 3], 3), None);
+            assert_eq!(repair(residual(&damaged), &doubts, &vec![0; 337], 3), None);
+        }
+    }
+
+    #[test]
+    fn repairs_are_seldom_mistakes() {
+        // Random frames, in which the doubts are spread as in noise. No more than 336 of 2^24 may be "repaired", and
+        // that whatever number of residuals is right.
         let mut random = crate::synth::Random::new(2);
-        let rounds = 4_000_000;
-        let found = (0..rounds).filter(|_| repairs.find(random.bits() as u32 & MASK, Length::Long).is_some()).count();
-        let expected = f64::from(rounds) * 6_328.0 / 16_777_216.0;
-        assert!((found as f64 - expected).abs() < 5.0 * expected.sqrt(), "{found} instead of about {expected:.0}");
+        for number in [1, 5, 40] {
+            let rounds = 800_000;
+            let found = (0..rounds)
+                .filter(|_| {
+                    let doubts: [f32; LONG_BITS] = std::array::from_fn(|_| (8.0 * random.fraction()) as f32);
+                    // Any set of values will do.
+                    let first = random.bits() as u32 & 0xFF_0000;
+                    let right: Vec<u32> = (0..number).map(|index| first + 1009 * index).collect();
+                    repair(random.bits() as u32 & MASK, &doubts, &right, 3).is_some()
+                })
+                .count();
+            let most = f64::from(rounds) * TRIES as f64 / 16_777_216.0;
+            assert!((found as f64) < most + 4.0 * most.sqrt(), "{found} instead of {most:.0} at most with {number}");
+            assert!(found as f64 > 0.3 * most, "only {found} with {number}: it could look further");
+        }
     }
 
     #[test]
-    fn a_smaller_table_repairs_less() {
+    fn only_so_many_bits_as_wished() {
+        let original = frame("8D40621D58C382D690C8AC2863A7");
+        for wrong in [vec![40], vec![40, 77], vec![3, 40, 77]] {
+            let mut damaged = original.clone();
+            turn_around(&mut damaged, &wrong);
+            for most in 0..=3 {
+                assert_eq!(repair(residual(&damaged), &doubts(112, &wrong), &[0], most).is_some(), most >= wrong.len(), "{wrong:?} {most}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_repair_of_clear_bits_is_refused() {
+        // Two wrong bits that look right, while 30 others are doubtful.
         let mut damaged = frame("8D40621D58C382D690C8AC2863A7");
-        damaged[5] ^= 0x10;
-        let one = residual(&damaged);
-        damaged[9] ^= 0x01;
-        let two = residual(&damaged);
-        assert!(Repairs::new(0).find(one, Length::Long).is_none());
-        assert!(Repairs::new(1).find(one, Length::Long).is_some());
-        assert!(Repairs::new(1).find(two, Length::Long).is_none());
-        assert!(Repairs::new(2).find(two, Length::Long).is_some());
+        turn_around(&mut damaged, &[50, 90]);
+        let clear: Vec<f32> = (0..112).map(|bit| if (10..40).contains(&bit) { 2.0 } else { 15.0 }).collect();
+        assert_eq!(repair(residual(&damaged), &clear, &[0], 3), None);
+        // A bit that must stay as it is does not come into question.
+        let mut fixed = doubts(112, &[50, 90]);
+        assert!(repair(residual(&damaged), &fixed, &[0], 3).is_some());
+        fixed[50] = f32::INFINITY;
+        assert_eq!(repair(residual(&damaged), &fixed, &[0], 3), None);
     }
 
     #[test]
-    fn bits_outside_a_short_frame_are_not_repaired() {
-        // This residual belongs to the first bit of a long frame. A short frame has no such bit.
-        let mut frame = [0; 14];
-        frame[0] = 0x80;
-        assert!(Repairs::new(2).find(residual(&frame), Length::Long).is_some());
-        assert!(Repairs::new(2).find(residual(&frame), Length::Short).is_none());
+    fn ways_are_counted() {
+        let mut random = crate::synth::Random::new(15);
+        for round in 0..30 {
+            let doubts: Vec<f32> = (0..if round % 2 == 0 { 112 } else { 56 }).map(|_| (30.0 * random.fraction()) as f32).collect();
+            for doubt in [0.0, 1.0, 5.0, 11.0] {
+                let sets = |most: usize| {
+                    let (mut count, bits) = (0, doubts.len());
+                    for a in 0..bits {
+                        count += usize::from(doubts[a] <= doubt);
+                        for b in (a + 1..bits).filter(|_| most >= 2) {
+                            count += usize::from(doubts[a] + doubts[b] <= doubt);
+                            count += if most >= 3 { (b + 1..bits).filter(|&c| doubts[a] + doubts[b] + doubts[c] <= doubt).count() } else { 0 };
+                        }
+                    }
+                    count
+                };
+                for most in 1..=3 {
+                    let (counted, right) = (ways(&doubts, doubt, most, usize::MAX), sets(most));
+                    // Sums that are equal but for the last digit may fall on either side.
+                    assert!(counted.abs_diff(right) <= right / 1000, "{counted} instead of {right}");
+                }
+            }
+        }
     }
 
     #[test]

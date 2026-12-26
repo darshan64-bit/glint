@@ -37,7 +37,7 @@ Decoder
                           where the antenna stands: for distances, aircraft on the ground and
                           to recognise wrong positions
   --max-range MILES       ignore positions further away, in nautical miles (default 450)
-  --fix N                 repair up to N doubtful bits in a message: 0, 1 or 2 (default)
+  --fix N                 repair up to N doubtful bits in a message, from 0 to 3 (default)
   --threshold X           how far a preamble must stand out from the noise (default 1.5); lower
                           finds weaker signals and takes more computing time
 
@@ -204,7 +204,7 @@ impl Config {
                     // Elsewhere it takes no value.
                     let given = attached.take().or_else(|| arguments.next_if(|next| !next.starts_with("--")));
                     if let Some(bits) = given {
-                        config.demodulator.repair = number(&name, &bits, 0, 2, "0, 1 or 2")?;
+                        config.demodulator.repair = number(&name, &bits, 0, 3, "0, 1, 2 or 3")?;
                     }
                 }
                 "--no-fix" => config.demodulator.repair = 0,
@@ -334,7 +334,7 @@ mod tests {
         let config = parse("--fix=0 --iq-file=name=with=signs.iq --throttle --net-ro-port 30002").unwrap();
         assert_eq!(config.input, Input::Recording { name: "name=with=signs.iq".to_owned(), throttled: true });
         assert_eq!((config.raw, config.demodulator.repair, config.ports), (false, 0, vec![(30002, Protocol::AvrOut)]));
-        assert_eq!((parse("--iq-file - --fix --raw --net").unwrap().demodulator.repair, parse("--iq-file - --no-fix").unwrap().demodulator.repair), (2, 0));
+        assert_eq!((parse("--iq-file - --fix --raw --net").unwrap().demodulator.repair, parse("--iq-file - --no-fix").unwrap().demodulator.repair), (3, 0));
         assert!(!parse("--iq-file - --quiet").unwrap().raw);
     }
 
@@ -377,8 +377,8 @@ mod tests {
     #[test]
     fn wrong_options_are_refused() {
         for (line, explanation) in [
-            ("--iq-file a --fix 3", "--fix takes 0, 1 or 2, not 3"),
-            ("--iq-file a --fix -1", "--fix takes 0, 1 or 2, not -1"),
+            ("--iq-file a --fix 4", "--fix takes 0, 1, 2 or 3, not 4"),
+            ("--iq-file a --fix -1", "--fix takes 0, 1, 2 or 3, not -1"),
             ("--iq-file", "--iq-file needs a value"),
             ("--threshold 0.5", "--threshold takes a number from 1 to 10, not 0.5"),
             ("--threshold NaN", "--threshold takes a number from 1 to 10, not NaN"),

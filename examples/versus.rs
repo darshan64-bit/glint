@@ -36,7 +36,7 @@
 
 use glint::identity::Addresses;
 use glint::crc::{self, Length};
-use glint::dsp::{Config, Demodulator, Evidence, Frame};
+use glint::dsp::{Config, Demodulator, Evidence, Frame, Judge};
 use glint::synth::{Filter, Random, Receiver, Transmission};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
@@ -66,6 +66,31 @@ fn format(line: &str) -> u32 {
     digits(line).take(2).fold(0, |value, digit| 16 * value + digit) >> 3
 }
 
+/// Believes frames like the program does, and notes them down.
+#[derive(Default)]
+struct Listener {
+    addresses: Addresses,
+    lines: Vec<Line>,
+    repaired: usize,
+}
+
+impl Judge for Listener {
+    fn believe(&mut self, frame: &Frame) -> bool {
+        let believed = self.addresses.judge(frame);
+        if believed {
+            self.repaired += usize::from(matches!(frame.evidence, Evidence::Repaired(_)));
+            // The pulses fill half of the time.
+            let above = 2.0 * (frame.signal - frame.noise) / frame.noise;
+            self.lines.push(Line { time: frame.timestamp(), frame: hex(frame.bytes()), strength: Some(10.0 * above.max(0.1).log10()) });
+        }
+        believed
+    }
+
+    fn expected(&self, format: u8) -> &[u32] {
+        self.addresses.expected(format)
+    }
+}
+
 /// Lets Glint decode a recording and, if there is one, readsb as well. Both get it block by block, so
 /// that a long one does not have to fit into memory. In the middle: how many frames Glint repaired.
 fn decode(mut recording: impl Read, config: &Config, readsb: Option<Command>) -> (Vec<Line>, usize, Vec<Line>) {
@@ -82,19 +107,7 @@ fn decode(mut recording: impl Read, config: &Config, readsb: Option<Command>) ->
         })
     });
 
-    let mut ours = Vec::new();
-    let mut repaired = 0;
-    let mut addresses = Addresses::new();
-    let mut believe = |frame: &Frame| {
-        let believed = addresses.judge(frame);
-        if believed {
-            repaired += usize::from(matches!(frame.evidence, Evidence::Repaired(_)));
-            // The pulses fill half of the time.
-            let above = 2.0 * (frame.signal - frame.noise) / frame.noise;
-            ours.push(Line { time: frame.timestamp(), frame: hex(frame.bytes()), strength: Some(10.0 * above.max(0.1).log10()) });
-        }
-        believed
-    };
+    let mut listener = Listener::default();
     let mut demodulator = Demodulator::new(config.clone());
     let mut block = vec![0; 1 << 16];
     loop {
@@ -102,13 +115,13 @@ fn decode(mut recording: impl Read, config: &Config, readsb: Option<Command>) ->
         if length == 0 {
             break;
         }
-        demodulator.push(&block[..length], &mut believe);
+        demodulator.push(&block[..length], &mut listener);
         if input.as_mut().is_some_and(|input| input.write_all(&block[..length]).is_err()) {
             eprintln!("readsb stopped before the end of the recording");
             input = None;
         }
     }
-    demodulator.finish(&mut believe);
+    demodulator.finish(&mut listener);
     drop(input); // This tells readsb that nothing more will come.
     let text = text.map_or(String::new(), |text| text.join().expect("text from readsb"));
     if let Some(mut child) = child {
@@ -120,7 +133,7 @@ fn decode(mut recording: impl Read, config: &Config, readsb: Option<Command>) ->
         .filter_map(|line| line.trim().strip_prefix('@')?.strip_suffix(';')?.split_at_checked(12))
         .filter_map(|(time, frame)| Some(Line { time: u64::from_str_radix(time, 16).ok()?, frame: frame.to_uppercase(), strength: None }))
         .collect();
-    (ours, repaired, theirs)
+    (listener.lines, listener.repaired, theirs)
 }
 
 /// Compares two lists of frames from the same recording.

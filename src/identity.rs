@@ -13,6 +13,7 @@
 //! a transponder and may use an address of its own making. A DF 18 without an error proves only its own sender: after
 //! that, repaired frames of the same kind are believed, too.
 
+use crate::crc::{self, Parity};
 use crate::dsp::{Evidence, Frame, CLOCK_RATE};
 use std::collections::HashMap;
 
@@ -37,11 +38,23 @@ struct Entry {
     last: u64,
 }
 
-/// The addresses heard lately.
-#[derive(Debug, Default)]
+/// The addresses heard lately, and the radars that ask them.
+#[derive(Debug)]
 pub struct Addresses {
     known: HashMap<u32, Entry>,
+    /// Those of aircraft that have been proved, in ascending order. Some may already be forgotten.
+    proved: Vec<u32>,
+    /// Replies of known aircraft to the radar with each code. Here every reply counts as a proof.
+    radars: [Entry; 128],
+    /// The codes that were heard more than by chance, in ascending order.
+    codes: Vec<u32>,
     tidied: u64,
+}
+
+impl Default for Addresses {
+    fn default() -> Self {
+        Self { known: HashMap::new(), proved: Vec::new(), radars: [Entry::default(); 128], codes: Vec::new(), tidied: 0 }
+    }
 }
 
 impl Addresses {
@@ -52,6 +65,8 @@ impl Addresses {
     /// The most addresses without a proof. Repaired frames may invent any number of them, so they must
     /// leave room for the real ones.
     const MOST_PROVISIONAL: usize = Self::MOST / 2;
+    /// So many replies prove a radar. One wrong bit among the last seven is enough to invent another one.
+    const REPLIES: u32 = 3;
 
     /// No addresses yet.
     pub fn new() -> Self {
@@ -87,6 +102,8 @@ impl Addresses {
                 }
                 true
             }
+            // The code is no more certain than the address.
+            Evidence::Repaired(_) if matches!(crc::check(frame.bytes()), Parity::Interrogator(code) if !self.codes.contains(&u32::from(code))) => false,
             Evidence::Repaired(_) if frame.format() == 18 => standing.max(self.standing(Self::sender(frame), frame.tick)) >= Standing::Heard,
             Evidence::Repaired(_) => {
                 if standing <= Standing::Provisional && matches!(frame.format(), 11 | 17) {
@@ -94,7 +111,34 @@ impl Addresses {
                 }
                 standing >= Standing::Heard
             }
-            Evidence::CleanForRadar(_) | Evidence::AddressOnly => standing >= Standing::Heard,
+            Evidence::CleanForRadar(code) => {
+                if standing >= Standing::Heard {
+                    self.hear_radar(code, frame.tick);
+                }
+                standing >= Standing::Heard
+            }
+            Evidence::AddressOnly => standing >= Standing::Heard,
+        }
+    }
+
+    /// What the parity of a frame of this format may lead to: an aircraft or a radar that is known. In ascending order.
+    /// Some may already be too old to be believed.
+    pub fn expected(&self, format: u8) -> &[u32] {
+        match format {
+            0 | 4 | 5 | 16 | 20 | 21 => &self.proved,
+            11 => &self.codes,
+            _ => &[],
+        }
+    }
+
+    fn hear_radar(&mut self, code: u8, tick: u64) {
+        let Some(radar) = self.radars.get_mut(usize::from(code)) else { return };
+        let before = if tick.saturating_sub(radar.last) <= Self::MEMORY { radar.proofs } else { 0 };
+        *radar = Entry { proofs: before.saturating_add(1), last: tick };
+        if radar.proofs >= Self::REPLIES {
+            if let Err(place) = self.codes.binary_search(&u32::from(code)) {
+                self.codes.insert(place, u32::from(code));
+            }
         }
     }
 
@@ -106,7 +150,10 @@ impl Addresses {
     fn remember(&mut self, address: u32, tick: u64, standing: Standing, proof: u32) {
         // Once a minute, forget what is too old.
         if tick.saturating_sub(self.tidied) > 60 * u64::from(CLOCK_RATE) {
-            self.known.retain(|_, entry| tick.saturating_sub(entry.last) <= Self::MEMORY);
+            let fresh = |entry: &Entry| tick.saturating_sub(entry.last) <= Self::MEMORY;
+            self.known.retain(|_, entry| fresh(entry));
+            self.proved.retain(|address| self.known.contains_key(address));
+            self.codes.retain(|&code| fresh(&self.radars[code as usize]));
             self.tidied = tick;
         }
         let most = if proof == 0 { Self::MOST_PROVISIONAL } else { Self::MOST };
@@ -116,12 +163,17 @@ impl Addresses {
         let entry = self.known.entry(address).or_default();
         let before = if standing == Standing::Unknown { 0 } else { entry.proofs };
         *entry = Entry { proofs: before.saturating_add(proof), last: tick };
+        if proof > 0 && Self::is_aircraft(address) {
+            if let Err(place) = self.proved.binary_search(&address) {
+                self.proved.insert(place, address);
+            }
+        }
     }
 
     /// Whether one of the other proven addresses passes this test. Only those that differ from `address` in a few
     /// bits come into question: more wrong bits at the end of a frame that is right otherwise do not happen.
     pub fn any_similar(&self, address: u32, tick: u64, mut test: impl FnMut(u32) -> bool) -> bool {
-        self.addresses().any(|other| other != address && (other ^ address).count_ones() <= 5 && self.standing(other, tick) >= Standing::Heard && test(other))
+        self.proved.iter().any(|&other| other != address && (other ^ address).count_ones() <= 5 && self.standing(other, tick) >= Standing::Heard && test(other))
     }
 
     /// How many addresses have at least this standing at this tick.
@@ -131,7 +183,12 @@ impl Addresses {
 
     /// All that are known, without the senders of DF 18.
     fn addresses(&self) -> impl Iterator<Item = u32> + '_ {
-        self.known.keys().copied().filter(|key| key >> 24 == 0)
+        self.known.keys().copied().filter(|&key| Self::is_aircraft(key))
+    }
+
+    /// Whether this is not a sender of DF 18.
+    fn is_aircraft(key: u32) -> bool {
+        key >> 24 == 0
     }
 }
 
@@ -147,12 +204,13 @@ mod tests {
     fn frame(format: u8, address: u32, tick: u64, evidence: Evidence) -> Frame {
         let mut bytes = vec![0x40; Length::of_format(format).bytes()];
         bytes[0] = format << 3 | 5;
+        let in_parity = matches!(format, 0 | 4 | 5 | 16 | 20 | 21);
         let overlay = match evidence {
-            Evidence::AddressOnly => address,
+            _ if in_parity => address,
             Evidence::CleanForRadar(code) => u32::from(code),
-            Evidence::Clean | Evidence::Repaired(_) => 0,
+            _ => 0,
         };
-        if evidence != Evidence::AddressOnly {
+        if !in_parity {
             bytes[1..4].copy_from_slice(&address.to_be_bytes()[1..]);
         }
         crc::seal(&mut bytes, overlay);
@@ -223,6 +281,46 @@ mod tests {
         // Repaired frames keep nothing alive. But an aircraft with a transponder may send both.
         assert!(!addresses.judge(&repaired(3 + Addresses::MEMORY / SECOND)));
         assert!(addresses.judge(&frame(17, ADDRESS, 200 * SECOND, Evidence::Clean)) && addresses.judge(&repaired(201)));
+    }
+
+    #[test]
+    fn known_aircraft_and_radars_are_listed() {
+        let mut addresses = Addresses::new();
+        assert!((0..32).all(|format| addresses.expected(format).is_empty()));
+        for address in [ADDRESS, 0x10, 0xFF_FFFE, ADDRESS] {
+            addresses.judge(&frame(17, address, SECOND, Evidence::Clean));
+        }
+        // These do not prove an aircraft.
+        addresses.judge(&frame(17, 0x20, SECOND, Evidence::Repaired(1)));
+        addresses.judge(&frame(18, 0x30, SECOND, Evidence::Clean));
+        for format in 0..32 {
+            let known: &[u32] = if matches!(format, 0 | 4 | 5 | 16 | 20 | 21) { &[0x10, ADDRESS, 0xFF_FFFE] } else { &[] };
+            assert_eq!(addresses.expected(format), known, "DF {format}");
+        }
+        // Replies in all these formats are believed after a repair.
+        assert!([0, 4, 5, 16, 20, 21].iter().all(|&format| addresses.judge(&frame(format, 0x10, 2 * SECOND, Evidence::Repaired(1)))));
+        assert!(!addresses.judge(&frame(4, 0x20, 2 * SECOND, Evidence::Repaired(1))));
+
+        // A radar is known after three replies of aircraft that are known. One alone may be a wrong bit.
+        let reply = |address: u32, code: u8, second: u64| frame(11, address, second * SECOND, Evidence::CleanForRadar(code));
+        let repaired = |code: u8, second: u64| {
+            let mut frame = reply(ADDRESS, code, second);
+            frame.evidence = Evidence::Repaired(1);
+            frame
+        };
+        (0..9).for_each(|_| assert!(!addresses.judge(&reply(0x20, 7, 3))));
+        for second in [3, 4] {
+            assert!(addresses.judge(&reply(ADDRESS, 9, second)) && addresses.judge(&reply(ADDRESS, 5, second)));
+            assert!(addresses.expected(11).is_empty() && !addresses.judge(&repaired(9, second)));
+        }
+        assert!(addresses.judge(&reply(0x10, 9, 5)) && addresses.judge(&reply(0x10, 5, 5)));
+        assert_eq!(addresses.expected(11), [5, 9]);
+        assert!(addresses.judge(&repaired(9, 6)) && !addresses.judge(&repaired(7, 6)));
+
+        // What was not heard for a while is taken off the lists.
+        addresses.judge(&reply(ADDRESS, 5, 100));
+        addresses.judge(&frame(17, 0x40, 190 * SECOND, Evidence::Clean));
+        assert_eq!((addresses.expected(4), addresses.expected(11)), (&[0x40][..], &[5][..]));
     }
 
     #[test]

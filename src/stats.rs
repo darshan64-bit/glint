@@ -107,8 +107,8 @@ impl Span {
     fn write(&self, out: &mut String) {
         let (demodulated, tracked) = (&self.demodulated, &self.tracked);
         let unchanged = demodulated.clean + demodulated.address_only;
-        let [one, two] = demodulated.repaired;
-        let received = unchanged + one + two;
+        let [one, two, three] = demodulated.repaired;
+        let received = unchanged + one + two + three;
         out.push('{');
         put!(out, "start", "{:.1}", self.start);
         put!(out, "end", "{:.1}", self.end);
@@ -117,11 +117,11 @@ impl Span {
         put!(out, "samples_dropped", "{}", self.dropped);
         put!(out, "samples_lost", "{}", self.lost);
         put!(out, "modeac", "0");
-        // Everything that looked like a message, what became of it, and the messages with 0, 1 and 2 repaired bits.
+        // Everything that looked like a message, what became of it, and the messages with 0, 1, 2 and 3 repaired bits.
         put!(out, "modes", "{}", demodulated.read);
         put!(out, "bad", "{}", demodulated.read.saturating_sub(received + demodulated.refused));
         put!(out, "unknown_icao", "{}", demodulated.refused);
-        put!(out, "accepted", "[{unchanged},{one},{two}]");
+        put!(out, "accepted", "[{unchanged},{one},{two},{three}]");
         if received > 0 {
             put!(out, "signal", "{:.1}", decibels((self.signals / received as f64) as f32));
             put!(out, "peak_signal", "{:.1}", decibels(self.strongest));
@@ -315,7 +315,7 @@ mod tests {
     /// A minute with so many messages, the strongest one overdriven.
     fn minute(statistics: &mut Statistics, messages: u64, end: f64) {
         let current = &mut statistics.current;
-        current.demodulated = Demodulated { samples: 144_000_000, candidates: 1000, read: 500 + messages, refused: 100, clean: messages - 3, repaired: [2, 1], address_only: 0 };
+        current.demodulated = Demodulated { samples: 144_000_000, candidates: 1000, read: 500 + messages, refused: 100, clean: messages - 3, repaired: [1, 1, 1], address_only: 0 };
         current.tracked.messages = messages;
         current.tracked.places[0] = 10;
         current.tracked.paired = 8;
@@ -346,7 +346,7 @@ mod tests {
             let local = span.get("local").unwrap();
             assert_eq!((local.number("samples_processed"), local.number("strong_signals")), (minutes * 144e6, minutes));
             assert_eq!((local.number("noise"), local.number("peak_signal")), (-30.0, -0.5));
-            assert_eq!(local.list("accepted")[1..], [Json::Number(2.0 * minutes), Json::Number(minutes)]);
+            assert_eq!(local.list("accepted")[1..], [Json::Number(minutes), Json::Number(minutes), Json::Number(minutes)]);
             assert_eq!(local.number("bad"), 400.0 * minutes);
             let positions = span.get("cpr").unwrap();
             assert_eq!((span.number("position_count_total"), positions.number("global_ok"), positions.number("local_ok")), (10.0 * minutes, 8.0 * minutes, 2.0 * minutes));
