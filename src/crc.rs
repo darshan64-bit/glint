@@ -194,7 +194,7 @@ impl Repair {
 
 /// So many sets of bits may be more likely than the one that is chosen, or as likely, if one residual is right. If
 /// several are right, the chance of a mistake grows, so it is divided by their number. This way 336 of 2^24 random
-/// frames are repaired by mistake.
+/// frames are repaired by mistake, and at most another 112 because any single bit may be wrong.
 const TRIES: usize = 3 * LONG_BITS;
 /// Never more bits than that are taken into account.
 const DOUBTFUL: usize = 16;
@@ -204,12 +204,20 @@ const DOUBTFUL: usize = 16;
 /// `doubts` holds for every bit of the frame how much less likely it is the other way round, as a logarithm: small
 /// for a doubtful bit, infinite for one that must stay as it is. `right` holds all residuals that would be right, in
 /// ascending order: 0, or the codes of known radars, or the addresses of known aircraft. Up to `most` bits are
-/// turned around.
+/// turned around. If only one residual is right, a single wrong bit may look as clear as it likes: then something
+/// much louder was in its place.
 pub fn repair(residual: u32, doubts: &[f32], right: &[u32], most: usize) -> Option<Repair> {
     let tries = TRIES.checked_div(right.len())?;
     let most = most.min(MOST_REPAIRED);
     if tries == 0 || most == 0 {
         return None;
+    }
+    if let [right] = right {
+        // No two or three other wrong bits leave the same residual as a single one.
+        let traces = &TRACES[LONG_BITS - doubts.len()..];
+        if let Some(bit) = (0..doubts.len()).find(|&bit| residual ^ right == traces[bit] && doubts[bit] < f32::INFINITY) {
+            return Some(Repair { bits: [bit as u8, 0, 0], count: 1, doubt: doubts[bit] });
+        }
     }
     // Among the most doubtful bits, enough of them for twice as many sets: the order depends on the doubts.
     let sets = |bits: usize| bits + bits * (bits - 1) / 2 + bits * (bits - 1) * (bits - 2) / 6;
@@ -455,7 +463,7 @@ mod tests {
     #[test]
     fn repairs_are_seldom_mistakes() {
         // Random frames, in which the doubts are spread as in noise. No more than 336 of 2^24 may be "repaired", and
-        // that whatever number of residuals is right.
+        // that whatever number of residuals is right. If it is only one, any single bit may be wrong as well.
         let mut random = crate::synth::Random::new(2);
         for number in [1, 5, 40] {
             let rounds = 800_000;
@@ -468,7 +476,8 @@ mod tests {
                     repair(random.bits() as u32 & MASK, &doubts, &right, 3).is_some()
                 })
                 .count();
-            let most = f64::from(rounds) * TRIES as f64 / 16_777_216.0;
+            let tries = TRIES + if number == 1 { LONG_BITS } else { 0 };
+            let most = f64::from(rounds) * tries as f64 / 16_777_216.0;
             assert!((found as f64) < most + 4.0 * most.sqrt(), "{found} instead of {most:.0} at most with {number}");
             assert!(found as f64 > 0.3 * most, "only {found} with {number}: it could look further");
         }
@@ -488,11 +497,15 @@ mod tests {
 
     #[test]
     fn a_repair_of_clear_bits_is_refused() {
-        // Two wrong bits that look right, while 30 others are doubtful.
+        // Two wrong bits that look right, while 30 others are doubtful. A single one is something else.
         let mut damaged = frame("8D40621D58C382D690C8AC2863A7");
         turn_around(&mut damaged, &[50, 90]);
         let clear: Vec<f32> = (0..112).map(|bit| if (10..40).contains(&bit) { 2.0 } else { 15.0 }).collect();
         assert_eq!(repair(residual(&damaged), &clear, &[0], 3), None);
+        turn_around(&mut damaged, &[90]);
+        assert_eq!(repair(residual(&damaged), &clear, &[0], 3).map(|repair| repair.bits().collect()), Some(vec![50]));
+        assert_eq!(repair(residual(&damaged), &clear, &[0, 1], 3), None);
+        turn_around(&mut damaged, &[90]);
         // A bit that must stay as it is does not come into question.
         let mut fixed = doubts(112, &[50, 90]);
         assert!(repair(residual(&damaged), &fixed, &[0], 3).is_some());

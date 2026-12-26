@@ -36,8 +36,9 @@
 //!    again, this tells how strong the noise was in each part of it. Bits that were hit by something else then
 //!    count as doubtful, however clear they look.
 //! 8. Parity. The scores tell for every bit how much worse its opposite would fit. A damaged frame is
-//!    repaired if up to three of its most doubtful bits explain the damage, see [`crc::repair`]. Formats that
-//!    carry an address in the parity are repaired, too: there it has to lead to an aircraft that is known.
+//!    repaired if one wrong bit or up to three of the most doubtful ones explain the damage, see
+//!    [`crc::repair`]. Formats that carry an address in the parity are repaired, too: there it has to lead to
+//!    an aircraft that is known.
 
 use crate::crc::{self, Length, Parity, LONG_BITS, MOST_REPAIRED};
 
