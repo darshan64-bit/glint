@@ -1,0 +1,38 @@
+# Compares this version with the last release, and with readsb. Every new version has to pass it before it is released.
+# By hand for any other state:  gh workflow run benchmark.yml --ref BRANCH
+name: Benchmark
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+    branches: [weak]
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: Benchmark (64-bit ARM)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build
+        run: cargo build --release --locked --bin glint --example versus --example traffic
+      - name: Fetch the last release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName' | grep -vx "$GITHUB_REF_NAME" | head -1)
+          gh release download "$last" --repo "$GITHUB_REPOSITORY" --pattern glint-arm64.deb
+          dpkg-deb -x glint-arm64.deb before
+          before/usr/bin/glint --version
+      - name: Build readsb
+        run: |
+          sudo apt-get update -q > /dev/null && sudo apt-get install -yq libncurses-dev libzstd-dev zlib1g-dev pkg-config > /dev/null
+          git clone -q --depth 1 https://github.com/wiedehopf/readsb.git
+          make -C readsb -j4 > /dev/null 2>&1
+          readsb/readsb --version
+      - name: Compare
+        run: python3 .github/benchmark.py target/release/glint target/release/examples/traffic target/release/examples/versus before/usr/bin/glint readsb/readsb | tee -a "$GITHUB_STEP_SUMMARY"; exit "${PIPESTATUS[0]}"
