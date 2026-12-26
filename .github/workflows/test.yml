@@ -29,6 +29,9 @@ jobs:
         if: matrix.architecture == 'armhf'
         run: sudo apt-get update -q > /dev/null && sudo apt-get install -yq qemu-user-static > /dev/null
       - name: Run all tests
+        env:
+          # The oldest processor that the 32-bit package is made for.
+          QEMU_CPU: cortex-a8
         run: cargo test --locked --no-fail-fast --target ${{ matrix.target }}
       - name: Build
         run: |

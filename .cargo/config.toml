@@ -1,7 +1,8 @@
-# Every 32-bit computer that Glint is made for has NEON, but Rust does not expect it.
+# Every 32-bit computer that Glint is made for has NEON, but Rust does not expect it. The instructions for this
+# processor are those that all of them have, from the Cortex-A8 on.
 [target.armv7-unknown-linux-gnueabihf]
-rustflags = ["-C", "target-feature=+neon"]
+rustflags = ["-C", "target-cpu=cortex-a9"]
 
 [target.armv7-unknown-linux-musleabihf]
-rustflags = ["-C", "target-feature=+neon"]
+rustflags = ["-C", "target-cpu=cortex-a9"]
 linker = "rust-lld"
