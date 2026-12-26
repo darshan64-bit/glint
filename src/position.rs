@@ -10,6 +10,10 @@
 //!
 //! What fails is not thrown away blindly. The last place that passed stays, and the other one becomes its rival.
 //! If the following messages agree with the rival, it was right, and takes over.
+//!
+//! For aircraft that do not tell their place, other computers work it out from the times at which several receivers
+//! heard them. That can go wrong by hundreds of kilometres, and nothing in the result shows it. So a place that was
+//! calculated only counts when the next result agrees with it.
 
 use crate::cpr::{self, Place};
 use crate::dsp::CLOCK_RATE;
@@ -52,6 +56,8 @@ pub struct Observation {
     pub margin: f64,
     /// The speed of the aircraft in knots, if it was heard lately.
     pub speed: Option<f32>,
+    /// Whether the aircraft did not tell it, but other computers have worked it out.
+    pub calculated: bool,
 }
 
 /// A place at which an aircraft was at some time.
@@ -100,6 +106,11 @@ fn seconds(from: u64, to: u64) -> f64 {
 impl Locator {
     /// So many messages in a row must agree with a place that contradicts the last one.
     const CONVINCING: u8 = 3;
+    /// Calculated places that arrive within so many seconds are the same result: it comes as an even and an odd one.
+    const SAME: f64 = 0.5;
+    /// After so many seconds, a rival confirms nothing any more, because the aircraft could be anywhere by then. For the
+    /// same reason a calculated place needs a confirmation again.
+    const FRESH: f64 = 60.0;
 
     /// The last place that has passed all tests.
     pub fn fix(&self) -> Option<Fix> {
@@ -130,7 +141,7 @@ impl Locator {
         let fix = |place| Fix { tick: new.tick, place, position: new.position, speed: new.speed };
 
         // Usually this is simple: the aircraft is still around where it was.
-        let valid = self.fix.filter(|old| Self::way(old, &new) < cpr::reach(surface));
+        let valid = self.fix.filter(|old| Self::way(old, &new) < cpr::reach(surface) && !(new.calculated && seconds(old.tick, new.tick) > Self::FRESH));
         if let Some(place) = valid.and_then(|old| Self::next(&old, &new)).filter(|&place| station.hears(place)) {
             self.fix = Some(fix(place));
             self.rival = None;
@@ -139,6 +150,7 @@ impl Locator {
         }
 
         // Otherwise it takes two messages to find a place, or one that agrees with the rival.
+        self.rival = self.rival.filter(|(rival, _)| seconds(rival.tick, new.tick) <= Self::FRESH);
         let near = valid.map(|old| old.place).or(station.place);
         let (place, clean) = match partner.and_then(|old| Some((cpr::pair(old.position.encoded, encoded, surface, near)?, old.clean && new.clean))) {
             Some(found) => found,
@@ -151,17 +163,18 @@ impl Locator {
         if !station.hears(place) {
             return self.refuse(Verdict::TooFar);
         }
-        let agreeing = match self.rival {
-            Some((rival, agreeing)) if rival.place.distance(place) <= Self::way(&rival, &new) => agreeing + 1,
-            _ => 1,
-        };
-        // Without a place that it contradicts, a clean pair is enough, or two of them if one was repaired.
-        let needed = if valid.is_some() { Self::CONVINCING } else { 2 - u8::from(clean) };
-        if agreeing >= needed {
+        let known = self.rival.filter(|(rival, _)| rival.place.distance(place) <= Self::way(rival, &new));
+        // Both halves of a result agree, of course. That does not count.
+        let repeated = known.filter(|(rival, _)| new.calculated && seconds(rival.tick, new.tick) < Self::SAME);
+        let agreeing = known.map_or(1, |(_, agreeing)| agreeing + 1);
+        // Without a place that it contradicts, a clean pair is enough, or two of them if one was repaired or if they
+        // were calculated.
+        let needed = if valid.is_some() { Self::CONVINCING } else { 2 - u8::from(clean && !new.calculated) };
+        if repeated.is_none() && agreeing >= needed {
             (self.fix, self.rival, self.refused) = (Some(fix(place)), None, 0);
             return Verdict::Accepted;
         }
-        self.rival = Some((fix(place), agreeing));
+        self.rival = repeated.or(Some((fix(place), agreeing)));
         if valid.is_some() { self.refuse(Verdict::TooFast) } else { Verdict::Open }
     }
 
@@ -173,6 +186,7 @@ impl Locator {
     /// For how many seconds an even and an odd message belong together. The standard says so.
     fn patience(new: &Observation) -> f64 {
         match (new.position.surface, new.speed) {
+            _ if new.calculated => Self::SAME,
             (false, _) => 10.0,
             (true, Some(speed)) if speed <= 25.0 => 50.0,
             (true, _) => 25.0,
@@ -228,7 +242,7 @@ mod tests {
             self.odd = !self.odd;
             let encoded = Encoded::new(Place { latitude, longitude }, self.odd, surface);
             let position = Position { encoded, surface, type_code: if surface { 7 } else { 11 }, supplement_b: false };
-            Observation { tick: (second * SECOND) as u64, position, clean: true, margin: 1000.0, speed: Some(if surface { 20.0 } else { 450.0 }) }
+            Observation { tick: (second * SECOND) as u64, position, clean: true, margin: 1000.0, speed: Some(if surface { 20.0 } else { 450.0 }), calculated: false }
         }
 
         /// Sends a clean position in the air. Even and odd ones take turns.
@@ -324,6 +338,53 @@ mod tests {
             scene.locator.observe(observation, &scene.station)
         };
         assert_eq!((send(0.0, false), send(0.5, true), send(1.0, false)), (Verdict::Open, Verdict::Open, Verdict::Accepted));
+    }
+
+    /// This is how it happened at a station: the first result was 213 km away from the truth, the next one came after
+    /// 95 seconds, and up to then the aircraft was at the wrong end of the map.
+    #[test]
+    fn one_calculated_place_is_not_enough() {
+        /// Two messages at the same time, an even and an odd one.
+        fn result(scene: &mut Scene, second: f64, latitude: f64, longitude: f64) -> [Verdict; 2] {
+            [(); 2].map(|()| {
+                let observation = Observation { calculated: true, margin: 5000.0, speed: None, ..scene.observation(second, latitude, longitude, false) };
+                scene.locator.observe(observation, &scene.station)
+            })
+        }
+        let mut scene = Scene::new();
+        assert_eq!(result(&mut scene, 0.0, 50.1, 1.3), [Verdict::Open; 2]);
+        assert_eq!(result(&mut scene, 95.0, 51.5, 0.0), [Verdict::Open; 2]);
+        assert_eq!(scene.locator.fix(), None);
+        assert_eq!(result(&mut scene, 106.0, 51.504, -0.008), [Verdict::Accepted; 2]);
+        scene.assert_at(51.504, -0.008);
+        // From now on one is enough, and a wrong one does no harm.
+        assert_eq!(result(&mut scene, 111.0, 51.506, -0.012), [Verdict::Accepted; 2]);
+        assert_eq!(result(&mut scene, 116.0, 50.1, 1.3), [Verdict::TooFast; 2]);
+        scene.assert_at(51.506, -0.012);
+        assert_eq!(result(&mut scene, 121.0, 51.51, -0.02), [Verdict::Accepted; 2]);
+        // Ten minutes later, the aircraft could have flown to the wrong place. So it takes two again.
+        assert_eq!(result(&mut scene, 721.0, 50.1, 1.3), [Verdict::Open; 2]);
+        assert_eq!(result(&mut scene, 726.0, 51.7, -0.4), [Verdict::Open; 2]);
+        scene.assert_at(51.51, -0.02);
+        assert_eq!(result(&mut scene, 731.0, 51.702, -0.404), [Verdict::Accepted; 2]);
+        scene.assert_at(51.702, -0.404);
+
+        // Whoever says the same thing again at once does not confirm it.
+        let mut scene = Scene::new();
+        assert_eq!([0.0, 0.1, 0.3, 0.4].map(|second| result(&mut scene, second, 51.5, 0.0)), [[Verdict::Open; 2]; 4]);
+        assert_eq!(result(&mut scene, 0.6, 51.5, 0.0), [Verdict::Accepted; 2]);
+    }
+
+    #[test]
+    fn an_old_rival_confirms_nothing() {
+        for (later, verdict) in [(50.0, Verdict::Accepted), (70.0, Verdict::Open)] {
+            let mut scene = Scene::new();
+            let mut send = |second: f64, latitude: f64| {
+                let observation = Observation { clean: false, ..scene.observation(second, latitude, 1.0, false) };
+                scene.locator.observe(observation, &scene.station)
+            };
+            assert_eq!((send(0.0, 52.0), send(0.5, 52.0), send(later, 52.05)), (Verdict::Open, Verdict::Open, verdict), "{later}");
+        }
     }
 
     #[test]

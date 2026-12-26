@@ -1,5 +1,18 @@
 # Changes
 
+## 0.2.1
+
+One fix, for aircraft that jump on the map.
+
+**Upgrade:** run the two commands of the [installation](https://github.com/darshan64-bit/glint#install) again. Your
+settings stay as they are, and reception stops for about three seconds.
+
+- Some aircraft do not send their position. An MLAT server works it out from the times at which several receivers heard
+  them, and now and then it is wrong. Such an aircraft now only appears on the map when two results in a row agree. Up
+  to now one was enough, and at a station this put an aircraft 213 km away from where it was, for a minute and a half
+- Speed and altitude from such a result wait for the confirmation too
+- Nothing changes for aircraft that send their position themselves
+
 ## 0.2.0
 
 Hears more, needs less, and keeps going when something breaks.

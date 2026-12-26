@@ -370,7 +370,8 @@ impl Aircraft {
         }
         let margin = if matches!(source, Source::Radar | Source::RadarTrack | Source::Multilateration) { 5000.0 } else { 1000.0 };
         let speed = report.ground_speed.or(self.ground_speed.get(tick));
-        let verdict = self.locator.observe(Observation { tick, position, clean, margin, speed }, station);
+        let calculated = source == Source::Multilateration;
+        let verdict = self.locator.observe(Observation { tick, position, clean, margin, speed, calculated }, station);
         if verdict == Verdict::Accepted {
             self.place_source = source;
             self.follow(position.surface, tick, source);
@@ -625,10 +626,14 @@ impl Tracker {
         if let Some(aircraft) = self.aircraft.get_mut(&key) {
             self.counts.multilateration += 1;
             let (source, report) = (Source::Multilateration, Report::read(bytes));
-            aircraft.heard[source as usize] = Some(now);
-            aircraft.update(&report, now, source, rank(source));
-            if let Some(Verdict::Accepted) = aircraft.locate(&report, now, source, true, &self.station) {
-                self.counts.places[source as usize] += 1;
+            let verdict = aircraft.locate(&report, now, source, true, &self.station);
+            // As long as the place is not confirmed, nothing else that was worked out with it can be believed. That also
+            // holds for the speed that follows a refused place.
+            let placed = aircraft.refused_positions() == 0 && aircraft.fix().is_some_and(|fix| now.saturating_sub(fix.tick) <= Value::<Fix>::VALID);
+            if verdict.map_or(placed, |verdict| verdict == Verdict::Accepted) {
+                aircraft.heard[source as usize] = Some(now);
+                aircraft.update(&report, now, source, rank(source));
+                self.counts.places[source as usize] += u64::from(verdict.is_some());
             }
         }
     }
@@ -887,12 +892,27 @@ mod tests {
         scene.tracker.receive_multilateration(&result(52.0, false), scene.tick());
         assert_eq!(scene.tracker.counts, Counts::default());
         scene.hear(&frames::all_call(A), Evidence::Clean);
-        for odd in [false, true] {
-            scene.tracker.receive_multilateration(&result(52.0, odd), scene.tick());
+        // One result is not enough, neither for the place nor for anything else.
+        for seconds in [0.0, 5.0] {
+            let aircraft = scene.aircraft(A);
+            assert_eq!((aircraft.fix(), aircraft.altitude.last(), aircraft.ground_speed.last(), aircraft.source(scene.tick())), (None, None, None, Source::Replies));
+            scene.now += seconds;
+            for message in [result(52.0, false), result(52.0, true), frames::squitter(18, 2, A, frames::velocity(300, 0, 0))] {
+                scene.tracker.receive_multilateration(&message, scene.tick());
+            }
         }
         let aircraft = scene.aircraft(A);
+        assert_eq!(aircraft.ground_speed.last(), Some(300.0));
         assert_eq!((aircraft.messages, aircraft.place_source, aircraft.source(scene.tick())), (1, Source::Multilateration, Source::Multilateration));
-        assert_eq!((aircraft.altitude.source(scene.tick()), scene.tracker.counts.places[Source::Multilateration as usize]), (Some(Source::Multilateration), 1));
+        assert_eq!((aircraft.altitude.source(scene.tick()), scene.tracker.counts.places[Source::Multilateration as usize]), (Some(Source::Multilateration), 2));
+        // A wrong one in between changes nothing.
+        scene.now += 5.0;
+        for message in [result(53.9, false), result(53.9, true), frames::squitter(18, 2, A, frames::velocity(100, 0, 0))] {
+            scene.tracker.receive_multilateration(&message, scene.tick());
+        }
+        let aircraft = scene.aircraft(A);
+        assert_eq!((aircraft.ground_speed.last(), aircraft.refused_positions()), (Some(300.0), 2));
+        assert!((aircraft.fix().unwrap().place.latitude - 52.0).abs() < 1e-3);
         // What the aircraft sends itself is better.
         scene.fly(A, 52.01, 1.0, 30_000);
         assert_eq!((scene.aircraft(A).place_source, scene.aircraft(A).altitude.source(scene.tick())), (Source::Adsb, Some(Source::Adsb)));

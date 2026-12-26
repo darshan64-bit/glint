@@ -456,9 +456,11 @@ mod tests {
             let parked = frames::squitter(18, 1, 0x12_3456, frames::surface(place, odd));
             tracker.receive(&Frame::invented(&parked, SECOND, Evidence::Clean)).unwrap();
             tracker.receive(&Frame::invented(&frames::all_call(0x3C_4DD2), SECOND, Evidence::Clean)).unwrap();
-            tracker.receive_multilateration(&frames::squitter(18, 2, 0x3C_4DD2, frames::airborne(Place { latitude: 52.0, longitude: 0.5 }, 10_000, odd)), SECOND);
         }
-        let mut aircraft = json(&tracker, SECOND);
+        for (second, odd) in [(1, false), (1, true), (6, false), (6, true)] {
+            tracker.receive_multilateration(&frames::squitter(18, 2, 0x3C_4DD2, frames::airborne(Place { latitude: 52.0, longitude: 0.5 }, 10_000, odd)), second * SECOND);
+        }
+        let mut aircraft = json(&tracker, 6 * SECOND);
         aircraft.sort_by_key(|aircraft| aircraft.text("hex").to_owned());
         let [result, parked] = &aircraft[..] else { panic!("{aircraft:?}") };
         assert_eq!((parked.text("hex"), parked.text("type"), parked.text("alt_baro"), parked.number("gs"), parked.number("nic")), ("~123456", "adsb_other", "ground", 17.0, 8.0));

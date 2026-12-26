@@ -39,6 +39,10 @@ sends nothing for ten seconds, it is started again, up to a minute long. The mai
 programs stay connected, and the aircraft stay known. The time that has passed is counted as lost samples, so that the
 clock is right again with the first new sample.
 
+This also helps after the start of a Raspberry Pi. It has no clock that goes on without power, so its time jumps as
+soon as it hears from the internet, and `rtl_tcp` ends if that is more than five seconds. Three seconds later it is
+back.
+
 The radio thread must never be late, so it does nothing else. This is about more than computing time: when memory is
 short, Linux throws out the parts of a program that were not used for some seconds, and has to read them from the card
 again. What is always in use stays.
@@ -104,6 +108,11 @@ A position message fits many places on Earth. An even and an odd one together, n
 a single one (on the ground 25 to 50 seconds). Later messages only need the last place. Every place has to pass two
 tests: could this antenna hear the aircraft there, and could it have flown there? If not, the last place stays, and
 the new one becomes a rival. When three messages agree with the rival, it takes over.
+
+Some aircraft do not tell their place. An MLAT server works it out from the times at which several receivers heard
+them. Such a result can be wrong by hundreds of kilometres, and nothing in it shows that. So Glint waits for the next
+one, at least half a second later: only if both agree, the aircraft appears on the map, and only then its speed from
+the same calculation counts. After a minute without a result it takes two again.
 
 ## Outputs (`json.rs`, `output.rs`, `net.rs`)
 
