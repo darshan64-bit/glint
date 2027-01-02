@@ -11,7 +11,7 @@ use glint::config::{Config, Input, HELP};
 use glint::dsp::{Counts, Demodulator, Evidence, Frame, Judge, CLOCK_RATE, SAMPLE_RATE};
 use glint::identity::Standing;
 use glint::json;
-use glint::net::Network;
+use glint::net::{Access, Network};
 use glint::receiver::{computing_time, Heard, Radio};
 use glint::stats::{Computing, Statistics};
 use std::fmt::Write as _;
@@ -185,8 +185,8 @@ struct Station {
 impl Station {
     fn new(config: &Config) -> Result<Self, String> {
         let mut network = Network::new(config.reduce_interval);
-        for (port, protocol) in &config.ports {
-            network.listen(config.address, *port, *protocol).map_err(|error| format!("cannot open port {port}: {error}"))?;
+        for (access, port, protocol) in &config.ports {
+            network.listen(*access, *port, *protocol).map_err(|error| format!("cannot open port {port}: {error}"))?;
         }
         config.targets.iter().for_each(|target| network.connect(target.clone()));
         let files = match &config.directory {
@@ -456,6 +456,10 @@ fn run() -> Result<(), String> {
         eprintln!("ignored, because Glint has no use for it: {}", config.ignored.join(" "));
     }
     let mut station = Station::new(&config)?;
+    let here: Vec<String> = config.ports.iter().filter(|(access, ..)| *access == Access::Here).map(|(_, port, _)| port.to_string()).collect();
+    if !here.is_empty() && !matches!(config.input, Input::Recording { .. }) {
+        eprintln!("takes messages on port {} from programs on this computer only", here.join(" and "));
+    }
     let result = match &config.input {
         Input::Recording { name, throttled } => {
             let result = if name == "-" { replay(io::stdin().lock(), &config, *throttled, &mut station) } else { File::open(name).and_then(|file| replay(file, &config, *throttled, &mut station)) };

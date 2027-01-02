@@ -92,7 +92,15 @@ Not tested yet: Virtual Radar Server and others. If you try one, please tell us 
 | 30005 | every message with its time and strength, in the Beast format |
 | 30002 | every message as text (AVR) |
 | 30003 | decoded values as text (BaseStation, SBS) |
-| 30004, 30104 | takes messages of other receivers and results of MLAT, in the Beast format |
+| 30004, 30104 | takes messages of other receivers and results of MLAT, in the Beast format, only from programs on the same computer |
+
+These are options in `NET_OPTIONS`, in the file `/etc/default/glint`:
+
+* **Messages from another computer:** `--net-bi-port 0.0.0.0:30004,30104` opens port 30004 to your network. Then every
+  device there can put aircraft on your map.
+* **Fewer messages, for a slow connection:** `--net-beast-reduce-out-port 30006` opens one more port in the Beast
+  format. It sends similar messages of an aircraft at most twice a second.
+* **A port at one address only:** put the address in front, as in `--net-bo-port 127.0.0.1:30005`.
 
 The folder for maps contains `aircraft.json` (new every second), `receiver.json`, `stats.json` and `status.json`,
 with the same names of fields as in readsb. The programs above work without its other files (`.binCraft`, `.pb`,
@@ -102,6 +110,22 @@ with the same names of fields as in readsb. The programs above work without its 
 files. So they work with Glint at once, and you can change to Glint and back without touching them. Only the name is
 the same. There is no code of readsb in Glint.
 
+## Without the package
+
+Every [release](https://github.com/darshan64-bit/glint/releases/latest) also has the plain program for each kind of
+processor: `glint-linux-arm64`, `glint-linux-armhf` and `glint-linux-amd64`. It needs nothing else to run, so it also
+works on systems that are not Debian, such as Alpine.
+
+```
+wget https://github.com/darshan64-bit/glint/releases/latest/download/{glint-linux-arm64,SHA256SUMS}
+sha256sum --check --ignore-missing SHA256SUMS
+chmod +x glint-linux-arm64
+./glint-linux-arm64 --device 0 --gain auto --net --write-json /tmp/glint
+```
+
+To use a stick, it needs the programs `rtl_sdr` and `rtl_tcp`, which most systems have in a package called `rtl-sdr`,
+and your user needs the right to use the stick. On Debian that is the group `plugdev`.
+
 ## Which radios
 
 | Radio | How | Tried |
@@ -109,7 +133,7 @@ the same. There is no code of readsb in Glint.
 | RTL-SDR stick at this computer | `--device 0` | yes, with the tuner R820T |
 | RTL-SDR stick at another computer | `rtl_tcp` runs there, and Glint here with `--device-type rtltcp --device HOST:1234` | yes |
 | SDRplay | its program `rsp_tcp` speaks the same language as `rtl_tcp` | not yet |
-| Airspy | its own decoder `airspy_adsb` can send Beast to port 30004. Glint then serves the maps, feeders and other programs | port 30004 yes, but not with an Airspy |
+| Airspy | its own decoder `airspy_adsb` on the same computer can send Beast to port 30004. Glint then serves the maps, feeders and other programs | port 30004 yes, but not with an Airspy |
 | Others | a program that writes 2.4 million samples per second, I and Q in turns, 8 bits without sign: `program \| glint --iq-file -` | with recordings |
 
 Sticks with another tuner should work too: Glint asks the stick which steps of amplification it has. If you have one
@@ -164,12 +188,23 @@ target/release/examples/traffic seconds=600 | target/release/glint --iq-file - -
 ## Limits
 
 * Only 2.4 million samples per second with 8 bits, as RTL-SDR sticks deliver them.
-* No Mode A and C, and no UAT on 978 MHz.
 * From about 300 aircraft at a time, Glint needs more computing time than readsb: with 1,000 it is 41 % of one core
   of a Raspberry Pi 3 instead of 22 %. It reads a fifth more messages then.
 * It is new. It was tested with recordings, with up to 1,000 artificial aircraft, and at one single station, where
   about a dozen aircraft are in range at a time.
 * It is made for enthusiasts. Never use it to navigate or to keep aircraft apart.
+
+**Not yet.** readsb can do these things, and Glint cannot so far:
+
+* Mode A and C, and UAT on 978 MHz
+* receivers that decode by themselves, like the Mode-S Beast, on USB
+* SDRplay, BladeRF and other radios without a program in between
+* input as text (AVR, SBS), and output for Virtual Radar Server or as a stream of JSON
+* traces of past flights, heatmaps and the outline of your range
+* names, types and owners of aircraft in its files
+* numbers for Prometheus, and a table of aircraft in the terminal
+
+If you need one of them, readsb is the better choice today.
 
 ## More
 

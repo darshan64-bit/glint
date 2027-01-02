@@ -38,6 +38,12 @@ jobs:
           cargo build --release --locked --target ${{ matrix.target }} --bin glint --example versus --example traffic
           packaging/build.sh target/${{ matrix.target }}/release/glint ${{ matrix.architecture }}
           cp target/${{ matrix.target }}/release/glint target/${{ matrix.target }}/release/examples/{versus,traffic} dist/
+      - name: The plain program works on Alpine
+        if: matrix.architecture != 'armhf'
+        run: |
+          docker run --rm -v "$PWD:/here:ro" alpine /here/dist/glint --iq-file /here/tests/recordings/formats.iq > alpine
+          dist/glint --iq-file tests/recordings/formats.iq > here
+          wc -l alpine && [ -s alpine ] && cmp alpine here
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.architecture }}
@@ -98,15 +104,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: { path: dist, pattern: "a*", merge-multiple: true }
+        with: { path: parts, pattern: "a*" }
       - name: Publish the packages
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+          mkdir dist
+          for architecture in arm64 armhf amd64; do
+            cp "parts/$architecture/glint-$architecture.deb" dist/
+            cp "parts/$architecture/glint" "dist/glint-linux-$architecture"
+          done
           cd dist
-          sha256sum glint-*.deb | tee SHA256SUMS
+          sha256sum glint-* | tee SHA256SUMS
           # Only what is new in this version, with every point and every paragraph in one line.
           awk '/^## /{version++; next} version!=1{next} /^$/{printf "\n"; begin=1; next} /^- /{printf "\n%s", $0; begin=0; next}
             {sub(/^ +/, ""); printf "%s%s", (begin ? "\n" : " "), $0; begin=0}' ../docs/CHANGES.md > ../notes
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Glint ${GITHUB_REF_NAME#v}" --notes-file ../notes glint-*.deb SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Glint ${GITHUB_REF_NAME#v}" --notes-file ../notes glint-* SHA256SUMS

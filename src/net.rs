@@ -45,6 +45,17 @@ impl Protocol {
     }
 }
 
+/// From where programs may connect to a port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// From every computer that can reach this one.
+    Everywhere,
+    /// Only from this computer.
+    Here,
+    /// Through this address of the computer.
+    At(IpAddr),
+}
+
 /// A server that Glint connects to by itself, again and again if necessary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
@@ -78,6 +89,8 @@ struct Client {
     waiting: Vec<u8>,
     reader: BeastReader,
     last_sent: Instant,
+    /// When something came from the other side.
+    last_heard: Instant,
     /// The connector it belongs to.
     connector: Option<usize>,
 }
@@ -108,6 +121,8 @@ pub struct Network {
     /// What has to go out next, for each of [`Protocol::OUT`].
     outgoing: [Vec<u8>; 4],
     reducer: Reducer,
+    /// When somebody was last told that there is no room.
+    refused: Option<Instant>,
     buffer: Box<[u8]>,
     /// Messages that have come in. Whoever deals with them takes them out.
     pub inbox: Vec<Incoming>,
@@ -122,8 +137,16 @@ impl Default for Network {
 }
 
 impl Network {
-    /// More would not make sense for a single receiver.
-    const MOST_CLIENTS: usize = 64;
+    /// So many programs may get messages. Those that send some have places of their own, so that neither kind can keep
+    /// the other one out. Servers that Glint connects to by itself always have a place.
+    const MOST_READERS: usize = 64;
+    /// So many programs may send messages.
+    const MOST_SENDERS: usize = 32;
+    /// If there is no room, a program that has not sent anything for so long gives its place to a new one. Its computer may
+    /// be gone without a word, and nothing else would ever tell. Otherwise silence is fine: at night, MLAT has no results.
+    const DORMANT: Duration = Duration::from_secs(600);
+    /// The log tells at most this often that there is no room.
+    const REMINDER: Duration = Duration::from_secs(60);
     /// At most so much is kept for a client that is slow: some 20 seconds of busy traffic.
     const MOST_WAITING: usize = 256 * 1024;
     /// After so long without a message, a sign of life.
@@ -140,19 +163,20 @@ impl Network {
             clients: Vec::new(),
             outgoing: Default::default(),
             reducer: Reducer::new(interval),
+            refused: None,
             buffer: vec![0; 16 * 1024].into_boxed_slice(),
             inbox: Vec::new(),
             traffic: Traffic::default(),
         }
     }
 
-    /// Lets other programs connect to this port. Without an address, they may come from everywhere. Returns the
-    /// port, which the system chooses if it is 0.
-    pub fn listen(&mut self, address: Option<IpAddr>, port: u16, protocol: Protocol) -> io::Result<u16> {
-        let listener = match address {
-            Some(address) => TcpListener::bind((address, port)),
+    /// Lets other programs connect to this port. Returns the port, which the system chooses if it is 0.
+    pub fn listen(&mut self, access: Access, port: u16, protocol: Protocol) -> io::Result<u16> {
+        let listener = match access {
+            Access::At(address) => TcpListener::bind((address, port)),
+            Access::Here => TcpListener::bind((Ipv4Addr::LOCALHOST, port)),
             // This takes connections of both kinds. Computers without the new kind need the old one.
-            None => TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).or_else(|error| match error.kind() {
+            Access::Everywhere => TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).or_else(|error| match error.kind() {
                 ErrorKind::AddrInUse | ErrorKind::PermissionDenied => Err(error),
                 _ => TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)),
             }),
@@ -160,6 +184,17 @@ impl Network {
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
         self.listeners.push((listener, protocol));
+        if access == Access::Here {
+            // The same for the new kind of address, which not every computer has.
+            match TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
+                Ok(listener) => {
+                    listener.set_nonblocking(true)?;
+                    self.listeners.push((listener, protocol));
+                }
+                Err(error) if error.kind() == ErrorKind::AddrInUse => return Err(error),
+                Err(_) => {}
+            }
+        }
         Ok(port)
     }
 
@@ -210,7 +245,7 @@ impl Network {
         self.reach_out(now);
         let mut index = 0;
         while index < self.clients.len() {
-            let alive = self.read(index) && self.write(index, now);
+            let alive = self.read(index, now) && self.write(index, now);
             if alive {
                 index += 1;
                 continue;
@@ -233,10 +268,25 @@ impl Network {
         for (listener, protocol) in &self.listeners {
             // Errors of a single connection are none of our business. There is nothing to do or an attempt fails.
             while let Ok((stream, peer)) = listener.accept() {
-                if self.clients.len() < Self::MOST_CLIENTS {
-                    if let Ok(client) = Client::new(stream, peer.to_string(), *protocol, now) {
-                        self.clients.push(client);
+                let sends = *protocol == Protocol::BeastIn;
+                let alike = |client: &Client| client.connector.is_none() && (client.protocol == Protocol::BeastIn) == sends;
+                let most = if sends { Self::MOST_SENDERS } else { Self::MOST_READERS };
+                if self.clients.iter().filter(|client| alike(client)).count() >= most {
+                    let dormant = |client: &Client| sends && alike(client) && now.duration_since(client.last_heard) >= Self::DORMANT;
+                    let quietest = self.clients.iter().enumerate().filter(|(_, client)| dormant(client)).min_by_key(|(_, client)| client.last_heard);
+                    if let Some(index) = quietest.map(|(index, _)| index) {
+                        self.clients.swap_remove(index);
+                    } else {
+                        if self.refused.is_none_or(|last| now.duration_since(last) >= Self::REMINDER) {
+                            let what = if sends { "send" } else { "take" };
+                            eprintln!("no room for {peer}: {most} programs {what} messages already");
+                            self.refused = Some(now);
+                        }
+                        continue;
                     }
+                }
+                if let Ok(client) = Client::new(stream, peer.to_string(), *protocol, now) {
+                    self.clients.push(client);
                 }
             }
         }
@@ -287,7 +337,7 @@ impl Network {
     }
 
     /// Reads what a client has sent. Returns whether it is still there.
-    fn read(&mut self, index: usize) -> bool {
+    fn read(&mut self, index: usize, now: Instant) -> bool {
         let client = &mut self.clients[index];
         // Others must have their turn, too.
         for _ in 0..8 {
@@ -295,6 +345,7 @@ impl Network {
                 Ok(0) => return false,
                 Ok(count) if client.protocol == Protocol::BeastIn => {
                     self.traffic.bytes_in += count as u64;
+                    client.last_heard = now;
                     let inbox = &mut self.inbox;
                     client.reader.read(&self.buffer[..count], |received| {
                         let mut bytes = [0; 14];
@@ -357,7 +408,7 @@ impl Client {
         stream.set_nonblocking(true)?;
         // Everything that belongs together is written at once anyway.
         stream.set_nodelay(true)?;
-        Ok(Self { stream, peer, protocol, waiting: Vec::new(), reader: BeastReader::default(), last_sent: now, connector: None })
+        Ok(Self { stream, peer, protocol, waiting: Vec::new(), reader: BeastReader::default(), last_sent: now, last_heard: now, connector: None })
     }
 }
 
@@ -380,7 +431,7 @@ mod tests {
     use crate::modes::Report;
     use crate::synth::frames;
 
-    const LOCAL: Option<IpAddr> = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    const LOCAL: Access = Access::At(IpAddr::V4(Ipv4Addr::LOCALHOST));
 
     fn message(frame: &[u8]) -> Message {
         Message { address: 0x40_621D, icao: true, report: Report::read(frame), place: None }
@@ -502,6 +553,75 @@ mod tests {
         assert_eq!(network.clients(), 0);
         assert!(most <= 2 * Network::MOST_WAITING, "{most}");
         drop(lazy);
+    }
+
+    /// All of 127.0.0.0/8 is this computer. So 127.0.0.2 tells whether a port is open at other addresses, too.
+    #[test]
+    fn a_port_for_this_computer_only() {
+        let mut network = Network::default();
+        let here = network.listen(Access::Here, 0, Protocol::BeastIn).unwrap();
+        let everywhere = network.listen(Access::Everywhere, 0, Protocol::BeastOut).unwrap();
+        let _clients = [TcpStream::connect(("127.0.0.1", here)).unwrap(), TcpStream::connect(("127.0.0.2", everywhere)).unwrap()];
+        until(&mut network, |network| network.clients() == 2);
+        assert_eq!(TcpStream::connect(("127.0.0.2", here)).unwrap_err().kind(), ErrorKind::ConnectionRefused);
+        // Both kinds of address, if the computer has both.
+        if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
+            let _client = TcpStream::connect((Ipv6Addr::LOCALHOST, here)).unwrap();
+            until(&mut network, |network| network.clients() == 3);
+        }
+    }
+
+    #[test]
+    fn there_is_room_for_both_kinds() {
+        let mut network = Network::default();
+        let (out, reduced) = (network.listen(LOCAL, 0, Protocol::BeastOut).unwrap(), network.listen(LOCAL, 0, Protocol::BeastReducedOut).unwrap());
+        let input = network.listen(LOCAL, 0, Protocol::BeastIn).unwrap();
+        let connect = |port| TcpStream::connect(("127.0.0.1", port)).unwrap();
+        // All ports that send share their places.
+        let _readers: Vec<_> = (0..Network::MOST_READERS).map(|index| connect(if index % 2 == 0 { out } else { reduced })).collect();
+        until(&mut network, |network| network.clients() == Network::MOST_READERS);
+        let closed = |stream: &mut TcpStream| {
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            matches!(stream.read(&mut [0; 10]), Ok(0))
+        };
+        let mut late = connect(out);
+        until(&mut network, |network| network.refused.is_some());
+        assert!(closed(&mut late));
+        // Senders still have theirs, and so have servers that Glint connects to.
+        let mut senders: Vec<_> = (0..Network::MOST_SENDERS).map(|_| connect(input)).collect();
+        until(&mut network, |network| network.clients() == Network::MOST_READERS + Network::MOST_SENDERS);
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        network.connect(Target { host: "127.0.0.1".to_owned(), port: server.local_addr().unwrap().port(), protocol: Protocol::BeastOut, identity: None });
+        until(&mut network, |network| network.clients() == Network::MOST_READERS + Network::MOST_SENDERS + 1);
+        // While the others are quiet for a short time only, nobody has to go.
+        network.refused = None;
+        let mut late = connect(input);
+        until(&mut network, |network| network.refused.is_some());
+        assert!(closed(&mut late));
+        // After a longer time, one of the quiet ones makes room. Never one that sends.
+        let soon = Instant::now() + Network::DORMANT;
+        let mut message = Vec::new();
+        output::beast(&mut message, 5, 0.25, &frames::all_call(0x40_621D));
+        senders[0].write_all(&message).unwrap();
+        for _ in 0..1000 {
+            network.serve(soon);
+            if !network.inbox.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut new = connect(input);
+        new.write_all(&message).unwrap();
+        for _ in 0..1000 {
+            network.serve(soon);
+            if network.inbox.len() == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!((network.inbox.len(), network.clients()), (2, Network::MOST_READERS + Network::MOST_SENDERS + 1));
+        senders[0].write_all(&message).unwrap();
+        until(&mut network, |network| network.inbox.len() == 3);
     }
 
     #[test]

@@ -8,10 +8,10 @@
 
 use crate::cpr::{Place, NAUTICAL_MILE};
 use crate::dsp;
-use crate::net::{Protocol, Target};
+use crate::net::{Access, Protocol, Target};
 use crate::position::Station;
 use crate::receiver::{Device, Settings};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 /// The text for `--help`.
@@ -48,13 +48,17 @@ Files
                           the place of the antenna in receiver.json: 0 not at all, 1 rounded to
                           about a kilometre, 2 exactly (default)
 
-Network (ports may be lists like 30004,30104; 0 means none)
+Network (ports may be lists like 30004,30104; 0 means none; 192.168.1.5:30005 opens a port only at
+         this address of the computer, and 0.0.0.0:30004 at all of them)
   --net                   open the usual ports: 30002, 30003, 30004, 30005 and 30104
   --net-bo-port PORTS     messages in the Beast format, with time and strength
   --net-ro-port PORTS     messages as text (AVR)
   --net-sbs-port PORTS    decoded values as text (BaseStation)
-  --net-bi-port PORTS     take messages and results of MLAT in the Beast format
-  --net-bind-address IP   accept connections only at this address, for example 127.0.0.1
+  --net-beast-reduce-out-port PORTS
+                          the same as --net-bo-port with fewer messages, for slow connections
+  --net-bi-port PORTS     take messages and results of MLAT in the Beast format, only from
+                          programs on this computer if no address is given
+  --net-bind-address IP   the address for all ports without one of their own, for example 127.0.0.1
   --net-connector HOST,PORT,PROTOCOL[,uuid=ID]
                           connect to a server; PROTOCOL is beast_out, beast_reduce_out,
                           beast_reduce_plus_out, raw_out, sbs_out or beast_in. May be repeated
@@ -102,10 +106,8 @@ pub struct Config {
     pub interval: f64,
     /// How exactly to write there where the antenna stands: 0, 1 or 2.
     pub accuracy: u8,
-    /// Ports to open.
-    pub ports: Vec<(u16, Protocol)>,
-    /// Where connections are accepted.
-    pub address: Option<IpAddr>,
+    /// Ports to open, and for whom.
+    pub ports: Vec<(Access, u16, Protocol)>,
     /// Servers to connect to.
     pub targets: Vec<Target>,
     /// For [`Protocol::BeastReducedOut`], in seconds.
@@ -157,7 +159,8 @@ impl Config {
         let (mut device, mut kind, mut recording, mut throttled) = (None, None, None, false);
         let mut radio = Settings { device: Device::Stick("0".to_owned()), gain: None, off: 0, bias_tee: false };
         let (mut latitude, mut longitude, mut net, mut quiet, mut raw) = (None, None, false, false, false);
-        let mut ports: Vec<(Protocol, Vec<u16>)> = Vec::new();
+        let mut ports: Vec<(Protocol, Vec<Port>)> = Vec::new();
+        let mut bind: Option<IpAddr> = None;
         let mut config = Self {
             input: Input::Network,
             demodulator: dsp::Config::default(),
@@ -166,7 +169,6 @@ impl Config {
             interval: 1.0,
             accuracy: 2,
             ports: Vec::new(),
-            address: None,
             targets: Vec::new(),
             reduce_interval: 0.5,
             raw: false,
@@ -221,7 +223,7 @@ impl Config {
                 "--net-beast-reduce-out-port" => ports.push((Protocol::BeastReducedOut, list(&name, &value()?)?)),
                 "--net-bind-address" => {
                     let address = value()?;
-                    config.address = Some(address.parse().map_err(|_| format!("{name} takes an address like 127.0.0.1, not {address}"))?);
+                    bind = Some(address.parse().map_err(|_| format!("{name} takes an address like 127.0.0.1, not {address}"))?);
                 }
                 "--net-connector" => config.targets.push(target(&value()?)?),
                 "--net-beast-reduce-interval" => config.reduce_interval = number(&name, &value()?, 0.0, 15.0, "seconds from 0 to 15")?,
@@ -266,10 +268,12 @@ impl Config {
         };
         // What is asked for replaces the usual ports.
         for (protocol, usual) in [(Protocol::BeastOut, &[30005][..]), (Protocol::AvrOut, &[30002]), (Protocol::BaseStationOut, &[30003]), (Protocol::BeastIn, &[30004, 30104]), (Protocol::BeastReducedOut, &[])] {
-            let asked: Vec<u16> = ports.iter().filter(|(other, _)| *other == protocol).flat_map(|(_, ports)| ports).copied().collect();
+            let asked: Vec<Port> = ports.iter().filter(|(other, _)| *other == protocol).flat_map(|(_, ports)| ports).copied().collect();
             let given = ports.iter().any(|(other, _)| *other == protocol);
-            let wanted = if given { &asked[..] } else if net { usual } else { &[] };
-            config.ports.extend(wanted.iter().filter(|port| **port != 0).map(|port| (*port, protocol)));
+            let wanted = if given { asked } else if net { usual.iter().map(|port| (None, *port)).collect() } else { Vec::new() };
+            // Whoever can send messages can put aircraft on the map. So that is only for this computer, unless asked for.
+            let access = |own: Option<IpAddr>| own.or(bind).map_or(if protocol == Protocol::BeastIn { Access::Here } else { Access::Everywhere }, Access::At);
+            config.ports.extend(wanted.into_iter().filter(|(_, port)| *port != 0).map(|(own, port)| (access(own), port, protocol)));
         }
         let silent = config.directory.is_none() && config.ports.is_empty() && config.targets.is_empty();
         config.raw = (raw || silent) && !quiet;
@@ -287,9 +291,13 @@ impl Config {
     }
 }
 
+/// A port, and the address that it is opened at, if it has one of its own.
+type Port = (Option<IpAddr>, u16);
+
 /// Ports, separated by commas.
-fn list(name: &str, text: &str) -> Result<Vec<u16>, String> {
-    text.split(',').map(|port| port.trim().parse().map_err(|_| format!("{name} takes ports like 30005, not {port}"))).collect()
+fn list(name: &str, text: &str) -> Result<Vec<Port>, String> {
+    let one = |text: &str| text.parse().map(|port| (None, port)).or_else(|_| text.parse::<SocketAddr>().map(|both| (Some(both.ip()), both.port())));
+    text.split(',').map(|port| one(port.trim()).map_err(|_| format!("{name} takes ports like 30005, not {port}"))).collect()
 }
 
 /// A server: `HOST,PORT,PROTOCOL` and perhaps `uuid=ID`.
@@ -333,7 +341,7 @@ mod tests {
         assert_eq!((config.raw, config.time, config.stats, config.demodulator.repair, config.demodulator.threshold), (true, true, true, 1, 2.5));
         let config = parse("--fix=0 --iq-file=name=with=signs.iq --throttle --net-ro-port 30002").unwrap();
         assert_eq!(config.input, Input::Recording { name: "name=with=signs.iq".to_owned(), throttled: true });
-        assert_eq!((config.raw, config.demodulator.repair, config.ports), (false, 0, vec![(30002, Protocol::AvrOut)]));
+        assert_eq!((config.raw, config.demodulator.repair, config.ports), (false, 0, vec![(Access::Everywhere, 30002, Protocol::AvrOut)]));
         assert_eq!((parse("--iq-file - --fix --raw --net").unwrap().demodulator.repair, parse("--iq-file - --no-fix").unwrap().demodulator.repair), (3, 0));
         assert!(!parse("--iq-file - --quiet").unwrap().raw);
     }
@@ -349,7 +357,8 @@ mod tests {
         .unwrap();
         let radio = Settings { device: Device::Stick("0".to_owned()), gain: None, off: 0, bias_tee: false };
         assert_eq!((&config.input, config.raw, config.interval), (&Input::Radio(radio), false, 1.0));
-        assert_eq!(config.ports, [(30005, Protocol::BeastOut), (30002, Protocol::AvrOut), (30003, Protocol::BaseStationOut), (30004, Protocol::BeastIn), (30104, Protocol::BeastIn)]);
+        let out = [(30005, Protocol::BeastOut), (30002, Protocol::AvrOut), (30003, Protocol::BaseStationOut)].map(|(port, protocol)| (Access::Everywhere, port, protocol));
+        assert_eq!(config.ports, [&out[..], &[(Access::Here, 30004, Protocol::BeastIn), (Access::Here, 30104, Protocol::BeastIn)]].concat());
         let identity = Some("00000000-1111-2222-3333-444444444444".to_owned());
         assert_eq!(config.targets, [Target { host: "feed.example.com".to_owned(), port: 30004, protocol: Protocol::BeastReducedOut, identity }]);
         assert_eq!((config.station.place.unwrap().longitude, config.station.range), (-0.1, 300.0 * 1852.0));
@@ -371,7 +380,28 @@ mod tests {
         assert_eq!(radio("--device 0 --gain -10").gain, None);
         let config = parse("--net-only").unwrap();
         assert_eq!((config.input, config.ports.len()), (Input::Network, 5));
-        assert!(parse("--net --net-bo-port 0 --device 0").unwrap().ports.iter().all(|(_, protocol)| *protocol != Protocol::BeastOut));
+        assert!(parse("--net --net-bo-port 0 --device 0").unwrap().ports.iter().all(|(_, _, protocol)| *protocol != Protocol::BeastOut));
+    }
+
+    #[test]
+    fn ports_have_addresses() {
+        let at = |address: &str| Access::At(address.parse().unwrap());
+        let ports = |line: &str| parse(&format!("--device 0 {line}")).unwrap().ports;
+        assert_eq!(
+            ports("--net-bi-port 30004,0.0.0.0:30104 --net-bo-port [::1]:30005,30015 --net-beast-reduce-out-port 192.168.1.5:30006"),
+            [
+                (at("::1"), 30005, Protocol::BeastOut),
+                (Access::Everywhere, 30015, Protocol::BeastOut),
+                (Access::Here, 30004, Protocol::BeastIn),
+                (at("0.0.0.0"), 30104, Protocol::BeastIn),
+                (at("192.168.1.5"), 30006, Protocol::BeastReducedOut),
+            ]
+        );
+        // One address for all that have none of their own, wherever it stands in the line.
+        assert_eq!(
+            ports("--net-bi-port 30004 --net-bo-port 127.0.0.1:30005 --net-bind-address 192.168.1.5 --net-sbs-port 30003"),
+            [(at("127.0.0.1"), 30005, Protocol::BeastOut), (at("192.168.1.5"), 30003, Protocol::BaseStationOut), (at("192.168.1.5"), 30004, Protocol::BeastIn)]
+        );
     }
 
     #[test]
@@ -392,6 +422,7 @@ mod tests {
             ("--device-type modesbeast", "--device-type takes rtlsdr, rtltcp or none, not modesbeast"),
             ("--device-type rtltcp", "--device-type rtltcp needs --device HOST:PORT"),
             ("--net-bo-port 30005,x", "--net-bo-port takes ports like 30005, not x"),
+            ("--net-bi-port attic:30004", "--net-bi-port takes ports like 30005, not attic:30004"),
             ("--net-bind-address everywhere", "--net-bind-address takes an address like 127.0.0.1, not everywhere"),
             ("--net-connector example.com,30004", "--net-connector takes HOST,PORT,PROTOCOL, not example.com,30004"),
             ("--net-connector example.com,30004,smoke", "--net-connector does not know the protocol smoke"),

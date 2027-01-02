@@ -1,5 +1,26 @@
 # Changes
 
+## 0.3.0
+
+Safer ports, and more ways to use them.
+
+**Upgrade:** run the two commands of the [installation](https://github.com/darshan64-bit/glint#install) again. Your
+settings stay as they are, and reception stops for about three seconds.
+
+**Does another computer send messages to your Glint?** Then open the port for it, because this is no longer the
+default: write `--net-bi-port 0.0.0.0:30004,30104` in `NET_OPTIONS` in `/etc/default/glint`, and start Glint again.
+Feeders and MLAT clients on the same computer need no change.
+
+- The ports 30004 and 30104 only take messages from programs on the same computer. Before this, every device in your
+  network could put aircraft on your map
+- Every port can have an address of its own, for example `--net-bo-port 127.0.0.1:30005`
+- Programs that take messages (64) and programs that send some (32) no longer share their places. If all are taken, the
+  log says so, and a sender that has been silent for at least ten minutes makes room
+- `--net-beast-reduce-out-port` is now explained and tested: a port with fewer messages, for slow connections
+- The release also has the plain program for each kind of processor, for systems that are not Debian. `SHA256SUMS` has
+  the checksums of all files
+- The README tells what readsb can do and Glint cannot yet
+
 ## 0.2.1
 
 One fix, for aircraft that jump on the map.

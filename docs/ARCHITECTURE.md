@@ -120,6 +120,12 @@ Files are written completely under another name and then renamed, so that no pro
 client has a queue of its own. If a program does not read what it gets, Glint disconnects it, instead of filling
 the memory.
 
+Programs that take messages and programs that send some have places of their own, so that neither can keep the other
+out, and servers that Glint connects to always have one. A computer can disappear without a word. Glint notices that
+where it sends something. Where it only listens, silence proves nothing: at night, MLAT has no results for hours. So
+Glint leaves such a connection alone, and only if all places are taken, the one that was silent for the longest time, at
+least ten minutes, makes room for a new one.
+
 Results of MLAT come back in the Beast format with a special mark in place of the time. Glint shows them if it
 knows no better place, and never passes them on as its own reception.
 
@@ -130,7 +136,8 @@ knows no better place, and never passes them on as its own reception.
 | Waiting samples | 48 blocks of 128 kB, 1.3 s |
 | Aircraft | 4,096 |
 | Known addresses | 8,192 |
-| Clients | 64, each with 256 kB waiting |
+| Programs that take messages | 64, each with 256 kB waiting |
+| Programs that send messages | 32 |
 
 An aircraft is forgotten five minutes after its last message.
 

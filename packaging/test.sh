@@ -61,6 +61,18 @@ check "it starts by itself" within 10 active glint
 sudo sed -i 's/^DECODER_OPTIONS=.*/DECODER_OPTIONS="--lat 51.5 --lon -0.12"/' /etc/default/glint
 sudo systemctl restart glint
 check "all aircraft are in the files" within 40 all_aircraft
+# The ports that take messages are for this computer only, the others for everybody.
+listens() { ss -Hltn "sport = :$1" | awk '{print $4}' | sort | xargs; }
+ss -Hltn
+check "port 30004 is closed for others" [ "$(listens 30004)" = "127.0.0.1:30004 [::1]:30004" ]
+check "port 30104 is closed for others" [ "$(listens 30104)" = "127.0.0.1:30104 [::1]:30104" ]
+check "port 30005 is open" [ "$(listens 30005)" = "*:30005" ]
+sudo sed -i 's/^NET_OPTIONS=.*/NET_OPTIONS="--net --net-bi-port 0.0.0.0:30004,30104 --net-beast-reduce-out-port 127.0.0.1:30006"/' /etc/default/glint
+sudo systemctl restart glint
+check "all aircraft are in the files with other ports" within 40 all_aircraft
+check "port 30004 is open when asked for" [ "$(listens 30004)" = "0.0.0.0:30004" ]
+check "port 30104 is still closed for others" [ "$(listens 30104)" = "127.0.0.1:30104 [::1]:30104" ]
+check "port 30006 sends" [ "$(timeout 5 cat < /dev/tcp/127.0.0.1/30006 | head -c 200 | wc -c)" = 200 ]
 driver=$(pgrep -f /usr/local/bin/rtl_tcp)
 sudo sed -i 's/--gain auto/--gain 40/' /etc/default/glint
 sudo systemctl stop glint

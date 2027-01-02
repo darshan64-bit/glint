@@ -8,7 +8,8 @@ DECODER_OPTIONS=""
 # The stick, by its number or serial number, and how much it amplifies: a number from 0 to 49.6, or auto.
 RECEIVER_OPTIONS="--device 0 --gain auto"
 
-# The usual ports for feeders and other programs: 30002, 30003, 30004, 30005 and 30104.
+# The usual ports for feeders and other programs: 30002, 30003, 30004, 30005 and 30104. The ports 30004 and 30104 take
+# messages, only from programs on this computer. "--net --net-bi-port 0.0.0.0:30004,30104" opens the first one to others.
 NET_OPTIONS="--net"
 
 # The files for maps. "--json-location-accuracy 1" rounds the place of your antenna in them to about a kilometre.
