@@ -599,6 +599,8 @@ impl Levels {
 struct Reading {
     /// Score of the best row of bits that ends with a 0, and of the best that ends with a 1.
     score: [f32; 2],
+    /// These two rows of bits. The last bit is the lowest one.
+    rows: [u128; 2],
     /// How each bit was read.
     steps: [Step; LONG_BITS],
 }
@@ -610,13 +612,11 @@ struct Step {
     score: [f32; 2],
     /// What it adds to the score: `[bit before][bit]`.
     adds: [[f32; 2]; 2],
-    /// Which bit before gives the better score, if this one is a 0 and if it is a 1.
-    before: [u8; 2],
 }
 
 impl Reading {
     fn new() -> Self {
-        Self { score: [0.0; 2], steps: [Step::default(); LONG_BITS] }
+        Self { score: [0.0; 2], rows: [0; 2], steps: [Step::default(); LONG_BITS] }
     }
 
     /// What a bit adds to the score, `[bit before][bit]`. `at` tells how well a pulse that covers so many
@@ -644,23 +644,24 @@ impl Reading {
     fn read(&mut self, score: impl Fn(usize, usize) -> f32, tick: usize, from: usize, to: usize) {
         if from == 0 {
             // Before the first bit there is silence, as after a 1.
-            self.score = [f32::NEG_INFINITY, 0.0];
+            (self.score, self.rows) = ([f32::NEG_INFINITY, 0.0], [0; 2]);
         }
         let start = tick + PREAMBLE + BIT * from;
         let (mut sample, mut phase) = (start / SAMPLE, start % SAMPLE);
-        let [mut zero, mut one] = self.score;
+        let ([mut zero, mut one], mut rows) = (self.score, self.rows);
         for step in &mut self.steps[from..to] {
             let adds = Self::step(|offset, ticks| score(sample + offset, ticks), phase);
             let best = |value: usize| {
                 let (after_zero, after_one) = (zero + adds[0][value], one + adds[1][value]);
-                (after_zero.max(after_one), u8::from(after_one >= after_zero))
+                let row = if after_one >= after_zero { rows[1] } else { rows[0] };
+                (after_zero.max(after_one), row << 1 | value as u128)
             };
-            let ((next_zero, before_zero), (next_one, before_one)) = (best(0), best(1));
-            (zero, one) = (next_zero, next_one);
-            *step = Step { score: [zero, one], adds, before: [before_zero, before_one] };
+            let ((next_zero, row_zero), (next_one, row_one)) = (best(0), best(1));
+            (zero, one, rows) = (next_zero, next_one, [row_zero, row_one]);
+            *step = Step { score: [zero, one], adds };
             (sample, phase) = next_bit(sample, phase);
         }
-        self.score = [zero, one];
+        (self.score, self.rows) = ([zero, one], rows);
     }
 
     /// The score up to this bit.
@@ -683,15 +684,13 @@ impl Reading {
         }
     }
 
-    /// The most likely bits, the first one on the air first in the first byte.
+    /// The most likely bits, the first one on the air first in the first byte. `bits` is where the last call of
+    /// [`Reading::read`] ended.
     fn bytes(&self, bits: usize, end: f32) -> [u8; LONG_BITS / 8] {
+        let [zero, one] = self.score;
+        let row = self.rows[usize::from(one >= zero + end)] << (u128::BITS as usize - bits);
         let mut bytes = [0; LONG_BITS / 8];
-        let [zero, one] = self.steps[bits - 1].score;
-        let mut value = u8::from(one >= zero + end);
-        for (bit, step) in self.steps[..bits].iter().enumerate().rev() {
-            bytes[bit / 8] |= value << (7 - bit % 8);
-            value = step.before[usize::from(value)];
-        }
+        bytes.copy_from_slice(&row.to_be_bytes()[..LONG_BITS / 8]);
         bytes
     }
 
@@ -873,6 +872,9 @@ struct Carrier {
     /// The samples of the frame, I and Q apart, so that four can be turned at once.
     i: [f32; TAIL],
     q: [f32; TAIL],
+    /// The same with the rotation taken out.
+    turned_i: [f32; TAIL],
+    turned_q: [f32; TAIL],
     /// The part of each sample that points along the pulses.
     straight: [f32; TAIL],
     /// Number of the first of these samples.
@@ -894,7 +896,7 @@ impl Carrier {
     const PAUSE: usize = 8;
 
     fn new() -> Self {
-        Self { i: [0.0; TAIL], q: [0.0; TAIL], straight: [0.0; TAIL], first: 0 }
+        Self { i: [0.0; TAIL], q: [0.0; TAIL], turned_i: [0.0; TAIL], turned_q: [0.0; TAIL], straight: [0.0; TAIL], first: 0 }
     }
 
     /// Finds the rotation and fills `straight`. Returns the power of the pulses.
@@ -902,14 +904,16 @@ impl Carrier {
     /// The angle is measured in four steps. Each one compares points that lie further apart than those
     /// of the step before. That makes it more exact, and the step before was exact enough to know how
     /// many whole turns lie between them. All angles are per tick, all times count from the start of
-    /// the preamble.
-    fn follow(&mut self, iq: &[[u8; 2]], tick: usize, bytes: &[u8; LONG_BITS / 8], bits: usize) -> f32 {
+    /// the preamble. `again` says that the last call was for the same frame, with other bits.
+    fn follow(&mut self, iq: &[[u8; 2]], tick: usize, bytes: &[u8; LONG_BITS / 8], bits: usize, again: bool) -> f32 {
         self.first = tick / SAMPLE;
         let phase = tick % SAMPLE;
         // From the start of the preamble to the silence behind the last bit.
         let length = (phase + PREAMBLE + BIT * bits) / SAMPLE + 1;
-        for ((i, q), pair) in self.i.iter_mut().zip(&mut self.q).zip(&iq[self.first..][..length]) {
-            Point { i: *i, q: *q } = Point::from_iq(*pair);
+        if !again {
+            for ((i, q), pair) in self.i.iter_mut().zip(&mut self.q).zip(&iq[self.first..][..length]) {
+                Point { i: *i, q: *q } = Point::from_iq(*pair);
+            }
         }
         let point = |sample: usize| Point { i: self.i[sample], q: self.q[sample] };
 
@@ -997,7 +1001,7 @@ impl Carrier {
             let direction = sum.times(1.0 / sum.along(sum).sqrt().max(1.0));
             // Up to the middle between this group and the next one.
             let next = groups.get(index + 1).map_or(length, |next| ((groups[index].0 + next.0) / 2.0) as usize / SAMPLE + 1);
-            for ((straight, i), q) in self.straight[sample..next].iter_mut().zip(&self.i[sample..next]).zip(&self.q[sample..next]) {
+            for ((straight, i), q) in self.straight[sample..next].iter_mut().zip(&self.turned_i[sample..next]).zip(&self.turned_q[sample..next]) {
                 *straight = i * direction.i + q * direction.q;
             }
             sample = next;
@@ -1027,9 +1031,11 @@ impl Carrier {
         let (mut turn_i, mut turn_q): ([f32; 4], [f32; 4]) = (std::array::from_fn(|lane| turns[lane].i), std::array::from_fn(|lane| turns[lane].q));
         let four = turns[4].turned_back(start);
         let whole = length.next_multiple_of(4).min(TAIL / 4 * 4);
-        for (i, q) in self.i[..whole].chunks_exact_mut(4).zip(self.q[..whole].chunks_exact_mut(4)) {
+        let samples = self.i[..whole].chunks_exact(4).zip(self.q[..whole].chunks_exact(4));
+        let turned = self.turned_i[..whole].chunks_exact_mut(4).zip(self.turned_q[..whole].chunks_exact_mut(4));
+        for ((i, q), (to_i, to_q)) in samples.zip(turned) {
             for lane in 0..4 {
-                (i[lane], q[lane]) = (i[lane] * turn_i[lane] + q[lane] * turn_q[lane], q[lane] * turn_i[lane] - i[lane] * turn_q[lane]);
+                (to_i[lane], to_q[lane]) = (i[lane] * turn_i[lane] + q[lane] * turn_q[lane], q[lane] * turn_i[lane] - i[lane] * turn_q[lane]);
             }
             for lane in 0..4 {
                 (turn_i[lane], turn_q[lane]) = (turn_i[lane] * four.i - turn_q[lane] * four.q, turn_i[lane] * four.q + turn_q[lane] * four.i);
@@ -1656,7 +1662,8 @@ impl Demodulator {
             return Outcome::Nothing;
         }
         let mut end = Reading::end(score, tick, bits);
-        let whole = reading.bytes(bits, end);
+        // A frame that turned out to be a short one has been read already, and a little further.
+        let whole = if length == Length::Short { bytes } else { reading.bytes(bits, end) };
         if whole[..short / 8] != bytes[..short / 8] {
             // What follows can change the last bits before it.
             pulses = Pulses::of_preamble(samples, tick);
@@ -1698,8 +1705,8 @@ impl Demodulator {
         }
 
         // Then along the carrier, if that explains the samples better.
-        for _ in 0..Carrier::ROUNDS {
-            let along = self.noise_along.levels(self.carrier.follow(&self.iq, tick, &frame.bytes, bits));
+        for round in 0..Carrier::ROUNDS {
+            let along = self.noise_along.levels(self.carrier.follow(&self.iq, tick, &frame.bytes, bits, round > 0));
             let (noise_along, straight, first) = (&self.noise_along, &self.carrier.straight, self.carrier.first);
             let score = |sample: usize, ticks: usize| along[noise_along.kind(sample)].score_along(ticks, straight[sample - first]);
             self.reading.read(score, tick, 0, bits);
@@ -2485,7 +2492,7 @@ mod tests {
                         let mut bytes = reading.bytes(112, Reading::end(score, tick, 112));
                         judge(place, &bytes);
                         for _ in 0..Carrier::ROUNDS {
-                            let levels = Levels::new(carrier.follow(&iq, tick, &bytes, 112), noise);
+                            let levels = Levels::new(carrier.follow(&iq, tick, &bytes, 112, false), noise);
                             let (straight, first) = (&carrier.straight, carrier.first);
                             let along = |sample: usize, ticks: usize| levels.score_along(ticks, straight[sample - first]);
                             reading.read(along, tick, 0, 112);
@@ -2558,7 +2565,7 @@ mod tests {
         let bytes = reading.bytes(112, 0.0);
         measure("bytes", 1.0, "each", &mut || { let _ = black_box(reading.bytes(112, 0.0)); });
         measure("doubts", 1.0, "each", &mut || { let _ = black_box(reading.doubts(112, 0.0)); });
-        measure("follow the carrier", 1.0, "each", &mut || { let _ = black_box(carrier.follow(&iq, tick, &bytes, 112)); });
+        measure("follow the carrier", 1.0, "each", &mut || { let _ = black_box(carrier.follow(&iq, tick, &bytes, 112, false)); });
         let along = |sample: usize, ticks: usize| levels.score_along(ticks, carrier.straight[sample - carrier.first]);
         measure("read 112 bits along the carrier", 1.0, "each", &mut || reading.read(along, black_box(tick), 0, 112));
         let mut noise_along = NoiseAlong::new();
@@ -2609,7 +2616,7 @@ mod tests {
                 let recording = receiver.record(&[Transmission { offset, drift, ..transmission(&SQUITTER, start, 60.0) }], 400);
                 let iq: Vec<[u8; 2]> = recording.chunks_exact(2).map(|pair| [pair[0], pair[1]]).collect();
                 let mut carrier = Carrier::new();
-                let power = carrier.follow(&iq, (start * 5.0) as usize, &SQUITTER, 112);
+                let power = carrier.follow(&iq, (start * 5.0) as usize, &SQUITTER, 112, false);
                 // So far off, the filter itself takes away a part.
                 let angle = std::f64::consts::PI * f64::max(offset.abs(), 1.0) / f64::from(SAMPLE_RATE);
                 let expected = (60.0 * 2.0 * UNIT * (angle.sin() / angle) as f32).powi(2);
