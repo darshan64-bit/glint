@@ -6,21 +6,24 @@
 //! One thread does nearly everything, block after block: read the messages, follow the aircraft, serve the network,
 //! write the files. Only the radio has a thread of its own, so that no samples get lost meanwhile.
 
-use glint::aircraft::Tracker;
+use glint::aircraft::{Message, Tracker};
 use glint::config::{Config, Input, HELP};
 use glint::dsp::{Counts, Demodulator, Evidence, Frame, Judge, CLOCK_RATE, SAMPLE_RATE};
 use glint::identity::Standing;
 use glint::json;
-use glint::net::{Access, Network};
+use glint::net::{Access, Network, Protocol};
+use glint::outline::Outline;
 use glint::receiver::{computing_time, Heard, Radio};
 use glint::stats::{Computing, Statistics};
+use glint::table;
+use glint::web::{self, Page, Request};
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{self, BufWriter, ErrorKind, Read, StdoutLock, Write};
+use std::io::{self, BufWriter, ErrorKind, IsTerminal, Read, StdoutLock, Write};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram};
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -89,14 +92,49 @@ struct Files {
 
 impl Files {
     fn write(&mut self, name: &str, contents: &str) {
-        match json::replace(&self.directory, name, contents) {
-            Ok(()) => self.failing = false,
-            Err(error) if !self.failing => {
-                eprintln!("cannot write {name} to {}: {error}", self.directory.display());
-                self.failing = true;
-            }
-            Err(_) => {}
+        write(&self.directory, name, contents, &mut self.failing);
+    }
+}
+
+/// Replaces a file, and reports the first problem of several in a row.
+fn write(directory: &Path, name: &str, contents: &str, failing: &mut bool) {
+    let result = json::replace(directory, name, contents);
+    if let (Err(error), false) = (&result, *failing) {
+        eprintln!("cannot write {name} to {}: {error}", directory.display());
+    }
+    *failing = result.is_err();
+}
+
+/// The table in the terminal.
+struct Screen {
+    text: String,
+    /// Columns and rows.
+    size: (usize, usize),
+    drawn: u32,
+}
+
+impl Screen {
+    fn show(&mut self, tracker: &Tracker, tick: u64, messages: u64) -> io::Result<()> {
+        // The window may change its size. Asking for it takes a program of its own, so that is done now and then.
+        if self.drawn % 5 == 0 {
+            self.size = Self::size().unwrap_or(self.size);
         }
+        table::draw(&mut self.text, tracker, tick, messages, self.size);
+        let mut out = io::stdout().lock();
+        if self.drawn == 0 {
+            out.write_all(table::CLEAR.as_bytes())?;
+        }
+        self.drawn = self.drawn.wrapping_add(1);
+        out.write_all(self.text.as_bytes())?;
+        out.flush()
+    }
+
+    fn size() -> Option<(usize, usize)> {
+        let terminal = File::open("/dev/tty").ok()?;
+        let answer = Command::new("stty").arg("size").stdin(terminal).stderr(Stdio::null()).output().ok()?;
+        let (rows, columns) = std::str::from_utf8(&answer.stdout).ok()?.trim().split_once(' ')?;
+        let number = |text: &str| text.parse().ok().filter(|number| (1..=1000).contains(number));
+        Some((number(columns)?, number(rows)?))
     }
 }
 
@@ -150,6 +188,10 @@ impl Judge for Station {
         self.heard.signal(frame.signal);
         let received = UNIX_EPOCH + Duration::from_secs_f64(self.clock.time(frame.timestamp()).max(0.0));
         self.network.send(frame, &message, received);
+        if let (Some(station), Some(place)) = (self.tracker.station().place, message.place) {
+            self.outline.add(station, place, message.report.altitude.unwrap_or(0), frame.tick);
+        }
+        self.announce(&message, frame.tick);
         if let Some(printer) = &mut self.printer {
             printer.print(frame);
         }
@@ -170,6 +212,20 @@ struct Station {
     heard: Heard,
     printer: Option<Printer>,
     files: Option<Files>,
+    /// The file for Prometheus, as folder and name, and whether the last attempt to write it has failed.
+    metrics: Option<(PathBuf, String, bool)>,
+    /// The contents of `receiver.json`.
+    receiver: String,
+    /// How far the antenna hears.
+    outline: Outline,
+    /// Whether others may know it. It tells where the antenna stands.
+    outline_shown: bool,
+    screen: Option<Screen>,
+    /// One aircraft, or a list of them, for the network.
+    text: String,
+    /// How often to send lists and to print statistics, in ticks.
+    list_interval: u64,
+    stats_interval: Option<u64>,
     supervisor: Supervisor,
     /// Repaired frames that were not believed because no other frame proves their address.
     held_back: u64,
@@ -180,25 +236,40 @@ struct Station {
     tune: Every,
     report: Every,
     minute: Every,
+    list: Every,
+    look: Every,
+    talk: Every,
 }
 
 impl Station {
     fn new(config: &Config) -> Result<Self, String> {
-        let mut network = Network::new(config.reduce_interval);
+        let mut network = Network::new(config.reduce_interval, config.forward);
         for (access, port, protocol) in &config.ports {
             network.listen(*access, *port, *protocol).map_err(|error| format!("cannot open port {port}: {error}"))?;
         }
         config.targets.iter().for_each(|target| network.connect(target.clone()));
+        let receiver = json::receiver(config.shown_place(), config.interval);
         let files = match &config.directory {
             None => None,
             Some(directory) => {
-                let place = json::receiver(config.shown_place(), config.interval);
                 std::fs::create_dir_all(directory)
-                    .and_then(|()| json::replace(directory, "receiver.json", &place))
+                    .and_then(|()| json::replace(directory, "receiver.json", &receiver))
                     .map_err(|error| format!("cannot write to {}: {error}", directory.display()))?;
                 Some(Files { directory: directory.clone(), interval: (config.interval * f64::from(CLOCK_RATE)) as u64, text: String::new(), failing: false })
             }
         };
+        let metrics = match &config.metrics {
+            None => None,
+            Some(path) => {
+                let name = path.file_name().and_then(|name| name.to_str()).ok_or_else(|| format!("--write-prom takes the name of a file, not {}", path.display()))?;
+                // Without a folder it is the current one.
+                let directory = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                Some((directory.to_owned(), name.to_owned(), false))
+            }
+        };
+        if config.interactive && !io::stdout().is_terminal() {
+            return Err("--interactive needs a terminal".to_owned());
+        }
         let now = Clock::now();
         Ok(Self {
             clock: Clock { zero: now },
@@ -208,6 +279,14 @@ impl Station {
             heard: Heard::default(),
             printer: config.raw.then(|| Printer { out: BufWriter::new(io::stdout().lock()), time: config.time, line: String::with_capacity(64), failure: None }),
             files,
+            metrics,
+            receiver,
+            outline: Outline::new(config.outline_hours),
+            outline_shown: config.accuracy > 0,
+            screen: config.interactive.then(|| Screen { text: String::new(), size: (80, 24), drawn: 0 }),
+            text: String::new(),
+            list_interval: (config.list_interval * f64::from(CLOCK_RATE)) as u64,
+            stats_interval: config.stats_interval.map(|seconds| u64::from(seconds) * SECOND),
             supervisor: Supervisor::find(),
             held_back: 0,
             before: Default::default(),
@@ -216,6 +295,9 @@ impl Station {
             tune: Every { next: SECOND },
             report: Every { next: 10 * SECOND },
             minute: Every { next: 60 * SECOND },
+            list: Every { next: SECOND },
+            look: Every { next: SECOND },
+            talk: Every { next: config.stats_interval.map_or(0, |seconds| u64::from(seconds) * SECOND) },
         })
     }
 
@@ -224,15 +306,30 @@ impl Station {
         self.network.serve(Instant::now());
         for incoming in std::mem::take(&mut self.network.inbox) {
             if incoming.multilateration {
-                self.tracker.receive_multilateration(incoming.frame(), tick);
+                if let Some(message) = self.tracker.receive_multilateration(incoming.frame(), tick) {
+                    self.network.send_multilateration(incoming.frame(), &message);
+                    self.announce(&message, tick);
+                }
                 self.network.traffic.accepted += 1;
             } else if let Some(message) = self.tracker.receive_remote(incoming.frame(), incoming.signal, tick) {
                 self.network.traffic.accepted += 1;
                 // Nobody knows when it has arrived there, compared with the clock here.
                 self.network.send_bytes(incoming.frame(), 0, incoming.signal, &message, SystemTime::now());
+                self.announce(&message, tick);
             } else {
                 self.network.traffic.refused += 1;
             }
+        }
+        // There is no message to pass on here, only what somebody has made of it.
+        for decoded in std::mem::take(&mut self.network.decoded) {
+            self.network.traffic.accepted += 1;
+            if let Some(message) = self.tracker.receive_decoded(&decoded, tick) {
+                self.announce(&message, tick);
+            }
+        }
+        for (number, request) in std::mem::take(&mut self.network.requests) {
+            let answer = self.answer(&request, tick, radio.as_deref());
+            self.network.answer(number, answer);
         }
         if let Some(printer) = &mut self.printer {
             printer.flush()?;
@@ -244,6 +341,16 @@ impl Station {
         }
         if self.files.as_ref().is_some_and(|files| self.update.is_due(tick, files.interval)) {
             self.write_aircraft(tick);
+        }
+        if self.network.wanted(Protocol::VirtualRadarOut) && self.list.is_due(tick, self.list_interval) {
+            json::virtual_radar(&mut self.text, &self.tracker, tick, self.clock.time(tick));
+            self.network.send_text(Protocol::VirtualRadarOut, &self.text);
+        }
+        if self.screen.is_some() && self.look.is_due(tick, SECOND) {
+            let messages = self.messages();
+            if let Some(screen) = &mut self.screen {
+                screen.show(&self.tracker, tick, messages)?;
+            }
         }
         if self.tune.is_due(tick, SECOND) {
             if let Some(radio) = &mut radio {
@@ -259,7 +366,60 @@ impl Station {
             self.collect(counts, radio.as_deref());
             self.write_statistics(tick, radio.as_deref());
         }
+        if self.stats_interval.is_some_and(|interval| self.talk.is_due(tick, interval)) {
+            self.collect(counts, radio.as_deref());
+            self.tell(tick);
+        }
         Ok(())
+    }
+
+    /// Tells everybody who wants to know it at once where an aircraft is.
+    fn announce(&mut self, message: &Message, tick: u64) {
+        if message.place.is_none() || !self.network.wanted(Protocol::JsonOut) {
+            return;
+        }
+        // Noise can look like a single message, so that the second one counts, as in the files.
+        if let Some(aircraft) = self.tracker.find(message.address, message.icao).filter(|aircraft| aircraft.messages > 1) {
+            json::line(&mut self.text, aircraft, &self.tracker, tick, self.clock.time(tick));
+            self.network.send_text(Protocol::JsonOut, &self.text);
+        }
+    }
+
+    /// Messages since the start, those of the last moment included.
+    fn messages(&self) -> u64 {
+        self.statistics.messages() + self.tracker.counts.messages
+    }
+
+    /// What somebody gets who asks over HTTP.
+    fn answer(&self, request: &Request, tick: u64, radio: Option<&Radio>) -> Vec<u8> {
+        const TEXT: &str = "text/plain; charset=utf-8";
+        const JSON: &str = "application/json";
+        let (target, only_description) = match request {
+            Request::Get { target, only_description } => (target, *only_description),
+            Request::Other => return web::answer(405, TEXT, "Glint only answers GET and HEAD\n", false),
+            Request::Broken => return web::answer(400, TEXT, "This is no request\n", false),
+        };
+        let (page, filter) = match web::read(target, &self.tracker) {
+            Ok(Some(found)) => found,
+            Ok(None) => return web::answer(404, TEXT, "There is no such page. / has a list\n", only_description),
+            Err(explanation) => return web::answer(400, TEXT, &format!("{explanation}\n"), only_description),
+        };
+        let (now, radio_gain, radio_off) = (self.clock.time(tick), radio.and_then(Radio::gain), radio.and_then(Radio::off));
+        let (kind, body) = match page {
+            Page::Index => (TEXT, web::INDEX.to_owned()),
+            Page::Aircraft => {
+                let mut text = String::new();
+                json::some_aircraft(&mut text, &self.tracker, tick, now, self.messages(), |aircraft| filter.wants(aircraft, tick));
+                (JSON, text)
+            }
+            Page::Receiver => (JSON, self.receiver.clone()),
+            Page::Statistics => (JSON, self.statistics.json(&self.tracker, tick, now, radio_gain, radio_off)),
+            Page::Status => (JSON, self.statistics.status(&self.tracker, tick, now)),
+            Page::Outline if self.outline_shown => (JSON, self.outline.json(tick)),
+            Page::Outline => return web::answer(404, TEXT, "The outline would tell where the antenna stands\n", only_description),
+            Page::Metrics => ("text/plain; version=0.0.4; charset=utf-8", self.statistics.metrics(&self.tracker, tick, radio_gain, radio_off)),
+        };
+        web::answer(200, kind, &body, only_description)
     }
 
     /// Brings the statistics of the current minute up to date.
@@ -277,8 +437,8 @@ impl Station {
     }
 
     fn write_aircraft(&mut self, tick: u64) {
+        let messages = self.messages();
         let Some(files) = &mut self.files else { return };
-        let messages = self.statistics.messages() + self.tracker.counts.messages;
         let mut text = std::mem::take(&mut files.text);
         json::all_aircraft(&mut text, &self.tracker, tick, self.clock.time(tick), messages);
         files.write("aircraft.json", &text);
@@ -286,9 +446,16 @@ impl Station {
     }
 
     fn write_statistics(&mut self, tick: u64, radio: Option<&Radio>) {
+        let (gain, off) = (radio.and_then(Radio::gain), radio.and_then(Radio::off));
+        if let Some((directory, name, failing)) = &mut self.metrics {
+            write(directory, name, &self.statistics.metrics(&self.tracker, tick, gain, off), failing);
+        }
         let Some(files) = &mut self.files else { return };
         let now = self.clock.time(tick);
-        files.write("stats.json", &self.statistics.json(&self.tracker, tick, now, radio.and_then(Radio::gain), radio.and_then(Radio::off)));
+        if self.outline_shown && self.tracker.station().place.is_some() {
+            files.write("outline.json", &self.outline.json(tick));
+        }
+        files.write("stats.json", &self.statistics.json(&self.tracker, tick, now, gain, off));
         files.write("status.json", &self.statistics.status(&self.tracker, tick, now));
     }
 
@@ -456,7 +623,7 @@ fn run() -> Result<(), String> {
         eprintln!("ignored, because Glint has no use for it: {}", config.ignored.join(" "));
     }
     let mut station = Station::new(&config)?;
-    let here: Vec<String> = config.ports.iter().filter(|(access, ..)| *access == Access::Here).map(|(_, port, _)| port.to_string()).collect();
+    let here: Vec<String> = config.ports.iter().filter(|(access, _, protocol)| *access == Access::Here && protocol.is_input()).map(|(_, port, _)| port.to_string()).collect();
     if !here.is_empty() && !matches!(config.input, Input::Recording { .. }) {
         eprintln!("takes messages on port {} from programs on this computer only", here.join(" and "));
     }

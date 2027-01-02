@@ -42,11 +42,15 @@ Decoder
                           finds weaker signals and takes more computing time
 
 Files
-  --write-json DIR        write aircraft.json, receiver.json, stats.json and status.json there
+  --write-json DIR        write aircraft.json, receiver.json, stats.json, status.json and
+                          outline.json there
   --write-json-every SEC  how often to write aircraft.json (default 1)
   --json-location-accuracy N
                           the place of the antenna in receiver.json: 0 not at all, 1 rounded to
                           about a kilometre, 2 exactly (default)
+  --range-outline-hours N outline.json has the farthest places of the last N hours, from 1 to 168
+                          (default 24)
+  --write-prom FILE       write numbers for Prometheus there every 10 seconds
 
 Network (ports may be lists like 30004,30104; 0 means none; 192.168.1.5:30005 opens a port only at
          this address of the computer, and 0.0.0.0:30004 at all of them)
@@ -58,10 +62,21 @@ Network (ports may be lists like 30004,30104; 0 means none; 192.168.1.5:30005 op
                           the same as --net-bo-port with fewer messages, for slow connections
   --net-bi-port PORTS     take messages and results of MLAT in the Beast format, only from
                           programs on this computer if no address is given
+  --net-ri-port PORTS     the same for messages as text (AVR)
+  --net-sbs-in-port PORTS the same for decoded values as text (BaseStation)
+  --net-json-port PORTS   one line of JSON for every place of an aircraft
+  --net-vrs-port PORTS    lists of all aircraft for Virtual Radar Server
+  --net-vrs-interval SEC  how often to send them (default 5)
+  --net-http-port PORTS   answer questions over HTTP, only from programs on this computer if no
+                          address is given: /aircraft.json, /metrics and others, see /
+  --forward-mlat          pass on results of MLAT to everybody who takes Beast, marked as such, but
+                          not to ports and servers for beast_reduce
+  --forward-mlat-sbs      the same for BaseStation, where nothing marks them
   --net-bind-address IP   the address for all ports without one of their own, for example 127.0.0.1
   --net-connector HOST,PORT,PROTOCOL[,uuid=ID]
                           connect to a server; PROTOCOL is beast_out, beast_reduce_out,
-                          beast_reduce_plus_out, raw_out, sbs_out or beast_in. May be repeated
+                          beast_reduce_plus_out, raw_out, sbs_out, json_out, vrs_out, beast_in,
+                          raw_in or sbs_in. May be repeated
   --net-beast-reduce-interval SEC
                           shortest time between two similar messages for beast_reduce (default 0.5)
 
@@ -71,7 +86,9 @@ Text
   --time                  put the time in front of each: @ and 12 hex digits instead of *. It counts
                           at 12 MHz from the first sample to the end of bit 56 of the message
   --stats                 print statistics to standard error at the end of a recording
+  --stats-every SEC       print them so often, at least 10 seconds apart
   --quiet                 print no messages
+  --interactive           show a table of the aircraft in the terminal instead
   --help, --version
 ";
 
@@ -114,21 +131,32 @@ pub struct Config {
     pub reduce_interval: f64,
     /// Whether to print the messages.
     pub raw: bool,
+    /// Whether to show a table of the aircraft.
+    pub interactive: bool,
     /// Whether to print the time of each.
     pub time: bool,
     /// Whether to print statistics at the end.
     pub stats: bool,
+    /// How often to print them meanwhile, in seconds.
+    pub stats_interval: Option<u32>,
+    /// For so many hours the outline of the range is remembered.
+    pub outline_hours: u32,
+    /// Where to write the numbers for Prometheus.
+    pub metrics: Option<PathBuf>,
+    /// For [`Protocol::VirtualRadarOut`], in seconds.
+    pub list_interval: f64,
+    /// Whether to pass on results of multilateration, as Beast and as BaseStation.
+    pub forward: [bool; 2],
     /// Options that were understood, but mean nothing to Glint.
     pub ignored: Vec<String>,
 }
 
 /// Options of other decoders that need no counterpart, and whether they take a value.
-const IGNORED: [(&str, bool); 26] = [
+const IGNORED: [(&str, bool); 21] = [
     ("--aggressive", false),
     ("--auto-exit", true),
     ("--dcfilter", false),
     ("--db-file", true),
-    ("--forward-mlat", false),
     ("--freq", true),
     ("--json-reliable", true),
     ("--mlat", false),
@@ -137,18 +165,14 @@ const IGNORED: [(&str, bool); 26] = [
     ("--metric", false),
     ("--net-buffer", true),
     ("--net-heartbeat", true),
-    ("--net-ri-port", true),
     ("--net-ro-interval", true),
     ("--net-ro-size", true),
     ("--net-verbatim", false),
     ("--no-interactive", false),
     ("--preamble-threshold", true),
-    ("--range-outline-hours", true),
-    ("--stats-every", true),
     ("--stats-range", false),
     ("--write-json-globe-index", false),
     ("--write-state", true),
-    ("--write-prom", true),
     ("--phase-enhance", false),
 ];
 
@@ -172,8 +196,14 @@ impl Config {
             targets: Vec::new(),
             reduce_interval: 0.5,
             raw: false,
+            interactive: false,
             time: false,
             stats: false,
+            stats_interval: None,
+            outline_hours: 24,
+            metrics: None,
+            list_interval: 5.0,
+            forward: [false; 2],
             ignored: Vec::new(),
         };
         while let Some(argument) = arguments.next() {
@@ -221,6 +251,17 @@ impl Config {
                 "--net-sbs-port" => ports.push((Protocol::BaseStationOut, list(&name, &value()?)?)),
                 "--net-bi-port" => ports.push((Protocol::BeastIn, list(&name, &value()?)?)),
                 "--net-beast-reduce-out-port" => ports.push((Protocol::BeastReducedOut, list(&name, &value()?)?)),
+                "--net-ri-port" => ports.push((Protocol::AvrIn, list(&name, &value()?)?)),
+                "--net-sbs-in-port" => ports.push((Protocol::BaseStationIn, list(&name, &value()?)?)),
+                "--net-json-port" => ports.push((Protocol::JsonOut, list(&name, &value()?)?)),
+                "--net-vrs-port" => ports.push((Protocol::VirtualRadarOut, list(&name, &value()?)?)),
+                "--net-vrs-interval" => config.list_interval = number(&name, &value()?, 0.5, 3600.0, "seconds from 0.5 to 3600")?,
+                "--net-http-port" => ports.push((Protocol::Http, list(&name, &value()?)?)),
+                "--forward-mlat" => config.forward[0] = true,
+                "--forward-mlat-sbs" => config.forward[1] = true,
+                // Elsewhere this may be a fraction.
+                "--range-outline-hours" => config.outline_hours = number(&name, &value()?, 1.0, 168.0_f64, "hours from 1 to 168")?.ceil() as u32,
+                "--write-prom" => config.metrics = Some(PathBuf::from(value()?)),
                 "--net-bind-address" => {
                     let address = value()?;
                     bind = Some(address.parse().map_err(|_| format!("{name} takes an address like 127.0.0.1, not {address}"))?);
@@ -230,7 +271,9 @@ impl Config {
                 "--raw" => raw = true,
                 "--time" => config.time = true,
                 "--stats" => config.stats = true,
+                "--stats-every" => config.stats_interval = Some(number(&name, &value()?, 10.0, 1e6, "seconds, at least 10")? as u32),
                 "--quiet" => quiet = true,
+                "--interactive" => config.interactive = true,
                 _ => {
                     let Some((_, takes_value)) = IGNORED.iter().find(|(ignored, _)| *ignored == name) else {
                         return Err(format!("unknown option {name}"));
@@ -246,6 +289,8 @@ impl Config {
             }
         }
 
+        // A table of a recording that is over in a second tells nobody anything.
+        throttled |= config.interactive;
         config.input = match (recording, kind.as_deref(), device) {
             (Some(name), ..) => Input::Recording { name, throttled },
             (None, Some("none"), _) => Input::Network,
@@ -267,16 +312,21 @@ impl Config {
             _ => return Err("--lat and --lon belong together".to_owned()),
         };
         // What is asked for replaces the usual ports.
-        for (protocol, usual) in [(Protocol::BeastOut, &[30005][..]), (Protocol::AvrOut, &[30002]), (Protocol::BaseStationOut, &[30003]), (Protocol::BeastIn, &[30004, 30104]), (Protocol::BeastReducedOut, &[])] {
+        for (protocol, usual) in [(Protocol::BeastOut, &[30005][..]), (Protocol::AvrOut, &[30002]), (Protocol::BaseStationOut, &[30003]), (Protocol::BeastIn, &[30004, 30104]), (Protocol::BeastReducedOut, &[]), (Protocol::JsonOut, &[]), (Protocol::VirtualRadarOut, &[]), (Protocol::AvrIn, &[]), (Protocol::BaseStationIn, &[]), (Protocol::Http, &[])] {
             let asked: Vec<Port> = ports.iter().filter(|(other, _)| *other == protocol).flat_map(|(_, ports)| ports).copied().collect();
             let given = ports.iter().any(|(other, _)| *other == protocol);
             let wanted = if given { asked } else if net { usual.iter().map(|port| (None, *port)).collect() } else { Vec::new() };
-            // Whoever can send messages can put aircraft on the map. So that is only for this computer, unless asked for.
-            let access = |own: Option<IpAddr>| own.or(bind).map_or(if protocol == Protocol::BeastIn { Access::Here } else { Access::Everywhere }, Access::At);
+            // Whoever can send messages can put aircraft on the map. So that is only for this computer, unless asked for. The
+            // same goes for questions, because web pages could ask them, too.
+            let usual = if protocol.is_input() || protocol == Protocol::Http { Access::Here } else { Access::Everywhere };
+            let access = |own: Option<IpAddr>| own.or(bind).map_or(usual, Access::At);
             config.ports.extend(wanted.into_iter().filter(|(_, port)| *port != 0).map(|(own, port)| (access(own), port, protocol)));
         }
-        let silent = config.directory.is_none() && config.ports.is_empty() && config.targets.is_empty();
+        let silent = config.directory.is_none() && config.metrics.is_none() && config.ports.is_empty() && config.targets.is_empty() && !config.interactive;
         config.raw = (raw || silent) && !quiet;
+        if config.raw && config.interactive {
+            return Err("--raw and --interactive both need the terminal".to_owned());
+        }
         Ok(config)
     }
 
@@ -313,7 +363,11 @@ fn target(text: &str) -> Result<Target, String> {
         "beast_reduce_plus_out" => (Protocol::BeastReducedOut, true),
         "raw_out" => (Protocol::AvrOut, false),
         "sbs_out" => (Protocol::BaseStationOut, false),
+        "json_out" => (Protocol::JsonOut, false),
+        "vrs_out" => (Protocol::VirtualRadarOut, false),
         "beast_in" => (Protocol::BeastIn, false),
+        "raw_in" => (Protocol::AvrIn, false),
+        "sbs_in" => (Protocol::BaseStationIn, false),
         other => return Err(format!("--net-connector does not know the protocol {other}")),
     };
     let mut identity = None;
@@ -358,12 +412,25 @@ mod tests {
         let radio = Settings { device: Device::Stick("0".to_owned()), gain: None, off: 0, bias_tee: false };
         assert_eq!((&config.input, config.raw, config.interval), (&Input::Radio(radio), false, 1.0));
         let out = [(30005, Protocol::BeastOut), (30002, Protocol::AvrOut), (30003, Protocol::BaseStationOut)].map(|(port, protocol)| (Access::Everywhere, port, protocol));
-        assert_eq!(config.ports, [&out[..], &[(Access::Here, 30004, Protocol::BeastIn), (Access::Here, 30104, Protocol::BeastIn)]].concat());
+        let input = [(30004, Protocol::BeastIn), (30104, Protocol::BeastIn), (30001, Protocol::AvrIn)].map(|(port, protocol)| (Access::Here, port, protocol));
+        assert_eq!(config.ports, [out, input].concat());
         let identity = Some("00000000-1111-2222-3333-444444444444".to_owned());
         assert_eq!(config.targets, [Target { host: "feed.example.com".to_owned(), port: 30004, protocol: Protocol::BeastReducedOut, identity }]);
         assert_eq!((config.station.place.unwrap().longitude, config.station.range), (-0.1, 300.0 * 1852.0));
         assert_eq!(config.shown_place(), Some(Place { latitude: 51.5, longitude: -0.1 }));
-        assert_eq!(config.ignored, ["--net-ri-port", "--range-outline-hours"]);
+        assert_eq!((config.ignored.len(), config.outline_hours), (0, 24));
+    }
+
+    #[test]
+    fn more_ways_in_and_out() {
+        let config = parse("--net-only --net-json-port 30047 --net-vrs-port 30010 --net-vrs-interval 2 --net-sbs-in-port 30008 --net-http-port 30080 --net-connector a,1,json_out --net-connector b,2,sbs_in").unwrap();
+        let more = [(Access::Everywhere, 30047, Protocol::JsonOut), (Access::Everywhere, 30010, Protocol::VirtualRadarOut), (Access::Here, 30008, Protocol::BaseStationIn), (Access::Here, 30080, Protocol::Http)];
+        assert_eq!((&config.ports[5..], config.list_interval), (&more[..], 2.0));
+        assert_eq!(config.targets.iter().map(|target| target.protocol).collect::<Vec<_>>(), [Protocol::JsonOut, Protocol::BaseStationIn]);
+        let config = parse("--device 0 --write-prom /run/glint.prom --stats-every 3600 --range-outline-hours 12.5 --forward-mlat").unwrap();
+        assert_eq!((config.metrics, config.stats_interval, config.outline_hours, config.forward, config.raw), (Some(PathBuf::from("/run/glint.prom")), Some(3600), 13, [true, false], false));
+        let config = parse("--iq-file a.iq --interactive").unwrap();
+        assert_eq!((config.interactive, config.raw, config.input), (true, false, Input::Recording { name: "a.iq".to_owned(), throttled: true }));
     }
 
     #[test]
@@ -413,6 +480,8 @@ mod tests {
             ("--threshold 0.5", "--threshold takes a number from 1 to 10, not 0.5"),
             ("--threshold NaN", "--threshold takes a number from 1 to 10, not NaN"),
             ("--time=yes", "--time takes no value"),
+            ("--iq-file a --raw --interactive", "--raw and --interactive both need the terminal"),
+            ("--device 0 --range-outline-hours 0", "--range-outline-hours takes hours from 1 to 168, not 0"),
             ("--loud", "unknown option --loud"),
             ("a.iq", "unknown option a.iq"),
             ("", "nothing to do: name a stick with --device or a recording with --iq-file"),

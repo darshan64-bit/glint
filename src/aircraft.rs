@@ -12,12 +12,13 @@
 //!   a similar address as well, its content has to decide.
 //! * Everything that jumps, like an altitude or a place, has to be heard again before it is believed.
 
-use crate::cpr::Place;
+use crate::cpr::{Encoded, Place};
 use crate::crc::{self, Parity};
 use crate::dsp::{Evidence, Frame, CLOCK_RATE};
 use crate::identity::{Addresses, Standing, Table};
 use crate::magnetic;
-use crate::modes::{self, Callsign, Heading, Register, Report, Source};
+use crate::modes::{self, Callsign, Heading, Position, Register, Report, Source};
+use crate::output::Decoded;
 use crate::position::{Fix, Locator, Observation, Station, Verdict};
 use std::collections::hash_map::Entry;
 
@@ -87,6 +88,7 @@ fn rank(source: Source) -> u8 {
         Source::Rebroadcast => 1,
         Source::Radar | Source::RadarTrack | Source::Replies => 2,
         Source::Multilateration => 3,
+        Source::Other => 4,
     }
 }
 
@@ -118,8 +120,10 @@ pub struct Aircraft {
     pub seen: u64,
     /// The last signals as fractions of the power that fills the converter.
     signals: [f32; 8],
+    /// How many signals there were. Messages from other programs may have none.
+    measured: u64,
     /// When something was heard from each [`Source`].
-    heard: [Option<u64>; 7],
+    heard: [Option<u64>; 8],
     /// See [`Report`] for the meaning of all these values.
     pub altitude: Value<i32>,
     /// See [`Report::height`].
@@ -219,7 +223,8 @@ impl Aircraft {
             messages: 0,
             seen: 0,
             signals: [0.0; 8],
-            heard: [None; 7],
+            measured: 0,
+            heard: [None; 8],
             altitude: Value::default(),
             height: Value::default(),
             height_above_altitude: Value::default(),
@@ -281,7 +286,7 @@ impl Aircraft {
 
     /// The mean of the last signals, as a fraction of the power that fills the converter.
     pub fn signal(&self) -> f32 {
-        let count = self.messages.clamp(1, 8) as usize;
+        let count = self.measured.clamp(1, 8) as usize;
         self.signals[..count].iter().sum::<f32>() / count as f32
     }
 
@@ -291,7 +296,7 @@ impl Aircraft {
         if self.fix().is_some_and(|fix| now.saturating_sub(fix.tick) <= Value::<Fix>::VALID) {
             return self.place_source;
         }
-        const ALL: [Source; 7] = [Source::Adsb, Source::AdsbOther, Source::Rebroadcast, Source::Radar, Source::RadarTrack, Source::Multilateration, Source::Replies];
+        const ALL: [Source; 8] = [Source::Adsb, Source::AdsbOther, Source::Rebroadcast, Source::Radar, Source::RadarTrack, Source::Multilateration, Source::Other, Source::Replies];
         let recently = |source: &&Source| self.heard[**source as usize].is_some_and(|tick| now.saturating_sub(tick) <= Value::<Fix>::VALID);
         ALL.iter().find(recently).copied().unwrap_or(self.position_source)
     }
@@ -368,9 +373,9 @@ impl Aircraft {
             self.locator.forget_messages();
             self.position_source = source;
         }
-        let margin = if matches!(source, Source::Radar | Source::RadarTrack | Source::Multilateration) { 5000.0 } else { 1000.0 };
+        let calculated = matches!(source, Source::Multilateration | Source::Other);
+        let margin = if calculated || matches!(source, Source::Radar | Source::RadarTrack) { 5000.0 } else { 1000.0 };
         let speed = report.ground_speed.or(self.ground_speed.get(tick));
-        let calculated = source == Source::Multilateration;
         let verdict = self.locator.observe(Observation { tick, position, clean, margin, speed, calculated }, station);
         if verdict == Verdict::Accepted {
             self.place_source = source;
@@ -488,7 +493,7 @@ pub struct Counts {
     /// See `airborne`.
     pub surface: u64,
     /// Places that were accepted, for each [`Source`].
-    pub places: [u64; 7],
+    pub places: [u64; 8],
     /// How many of those had an even and an odd message close together.
     pub paired: u64,
     /// Positions that are not places yet.
@@ -612,28 +617,84 @@ impl Tracker {
             self.addresses.prove(address, now);
         }
         self.counts.messages += 1;
-        Some(self.take_in(bytes, address, Report::read(bytes), now, true, Some(signal)))
+        Some(self.take_in(bytes, address, Report::read(bytes), now, true, Some(signal).filter(|signal| *signal > 0.0)))
     }
 
     /// Takes in a result of multilateration: a place that other computers have worked out from the times at which
-    /// several receivers heard the aircraft. It comes in the form of a frame of format 18.
-    pub fn receive_multilateration(&mut self, bytes: &[u8], now: u64) {
+    /// several receivers heard the aircraft. It comes in the form of a frame of format 18. Returns what was believed.
+    pub fn receive_multilateration(&mut self, bytes: &[u8], now: u64) -> Option<Message> {
         if bytes.len() != 14 || crc::format(bytes) != 18 || crc::check(bytes) != Parity::Whole {
-            return;
+            return None;
         }
-        let key = Self::key(crc::announced_address(bytes), modes::source_of_df18(bytes).is_none_or(|(_, icao)| icao));
+        let icao = modes::source_of_df18(bytes).is_none_or(|(_, icao)| icao);
+        self.take_in_multilateration(crc::announced_address(bytes), icao, Report::read(bytes), now)
+    }
+
+    /// Takes in what another program says about an aircraft in decoded values. Nobody knows how sure they are, so they
+    /// only count as long as nothing better is known, and a place needs a second one that agrees with it. Returns what
+    /// was believed.
+    pub fn receive_decoded(&mut self, decoded: &Decoded, now: u64) -> Option<Message> {
+        let Decoded { address, icao, report, place, multilateration } = *decoded;
+        // All places have to pass the same tests, in the form in which aircraft send them: as an even and an odd one.
+        // That moves them by a few metres at most.
+        let halves = place.map(|place| [false, true].map(|odd| Position { encoded: Encoded::new(place, odd, false), surface: false, type_code: 0, supplement_b: false }));
+        if multilateration {
+            let first = Report { position: halves.map(|[even, _]| even), ..report };
+            let believed = self.take_in_multilateration(address, icao, first, now);
+            return match halves {
+                Some([_, odd]) => self.take_in_multilateration(address, icao, Report { position: Some(odd), ..report }, now).or(believed),
+                None => believed,
+            };
+        }
+        let source = Source::Other;
+        let aircraft = Self::find_or_add(&mut self.aircraft, &mut self.counts, address, icao, source)?;
+        aircraft.messages += 1;
+        aircraft.seen = aircraft.seen.max(now);
+        aircraft.heard[source as usize] = Some(now);
+        aircraft.update(&report, now, source, rank(source));
+        self.counts.messages += 1;
+        let mut message = Message { address, icao, report, place: None };
+        for position in halves.into_iter().flatten() {
+            match aircraft.locate(&Report { position: Some(position), ..report }, now, source, true, &self.station) {
+                Some(Verdict::Accepted) => message.place = aircraft.fix().map(|fix| fix.place),
+                // Both halves are the same place, so it only counts once.
+                Some(Verdict::TooFast) if position.encoded.odd => self.counts.too_fast += 1,
+                Some(Verdict::TooFar) if position.encoded.odd => self.counts.too_far += 1,
+                _ => {}
+            }
+        }
+        self.counts.places[source as usize] += u64::from(message.place.is_some());
+        Some(message)
+    }
+
+    fn take_in_multilateration(&mut self, address: u32, icao: bool, report: Report, now: u64) -> Option<Message> {
         // Only aircraft that this receiver hears itself. The results come a little late.
-        if let Some(aircraft) = self.aircraft.get_mut(&key) {
-            self.counts.multilateration += 1;
-            let (source, report) = (Source::Multilateration, Report::read(bytes));
-            let verdict = aircraft.locate(&report, now, source, true, &self.station);
-            // As long as the place is not confirmed, nothing else that was worked out with it can be believed. That also
-            // holds for the speed that follows a refused place.
-            let placed = aircraft.refused_positions() == 0 && aircraft.fix().is_some_and(|fix| now.saturating_sub(fix.tick) <= Value::<Fix>::VALID);
-            if verdict.map_or(placed, |verdict| verdict == Verdict::Accepted) {
-                aircraft.heard[source as usize] = Some(now);
-                aircraft.update(&report, now, source, rank(source));
-                self.counts.places[source as usize] += u64::from(verdict.is_some());
+        let aircraft = self.aircraft.get_mut(&Self::key(address, icao))?;
+        self.counts.multilateration += 1;
+        let source = Source::Multilateration;
+        let verdict = aircraft.locate(&report, now, source, true, &self.station);
+        // As long as the place is not confirmed, nothing else that was worked out with it can be believed. That also
+        // holds for the speed that follows a refused place.
+        let placed = aircraft.refused_positions() == 0 && aircraft.fix().is_some_and(|fix| now.saturating_sub(fix.tick) <= Value::<Fix>::VALID);
+        if verdict.map_or(placed, |verdict| verdict == Verdict::Accepted) {
+            aircraft.heard[source as usize] = Some(now);
+            aircraft.update(&report, now, source, rank(source));
+            self.counts.places[source as usize] += u64::from(verdict.is_some());
+            let place = verdict.and(aircraft.fix()).map(|fix| fix.place);
+            return Some(Message { address, icao, report, place });
+        }
+        None
+    }
+
+    /// The aircraft with this address, a new one if necessary. `None` if there are too many.
+    fn find_or_add<'a>(all: &'a mut Table<Aircraft>, counts: &mut Counts, address: u32, icao: bool, source: Source) -> Option<&'a mut Aircraft> {
+        let full = all.len() >= Self::MOST;
+        match all.entry(Self::key(address, icao)) {
+            Entry::Occupied(entry) => Some(entry.into_mut()),
+            Entry::Vacant(_) if full => None,
+            Entry::Vacant(entry) => {
+                counts.aircraft += 1;
+                Some(entry.insert(Aircraft::new(address, icao, source)))
             }
         }
     }
@@ -672,16 +733,11 @@ impl Tracker {
             _ => (Source::Replies, true),
         };
         let mut message = Message { address, icao, report, place: None };
-        let full = self.aircraft.len() >= Self::MOST;
-        let aircraft = match self.aircraft.entry(Self::key(address, icao)) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(_) if full => return message,
-            Entry::Vacant(entry) => {
-                self.counts.aircraft += 1;
-                entry.insert(Aircraft::new(address, icao, source))
-            }
-        };
-        aircraft.signals[(aircraft.messages % 8) as usize] = signal.unwrap_or(0.0);
+        let Some(aircraft) = Self::find_or_add(&mut self.aircraft, &mut self.counts, address, icao, source) else { return message };
+        if let Some(signal) = signal {
+            aircraft.signals[(aircraft.measured % 8) as usize] = signal;
+            aircraft.measured += 1;
+        }
         aircraft.messages += 1;
         aircraft.seen = aircraft.seen.max(tick);
         aircraft.heard[source as usize] = Some(tick);
@@ -928,6 +984,49 @@ mod tests {
             scene.tracker.receive_multilateration(&wrong, scene.tick());
         }
         assert_eq!(scene.tracker.counts, before);
+    }
+
+    #[test]
+    fn decoded_values_from_other_programs() {
+        let mut scene = Scene::new();
+        let decoded = |latitude: f64, altitude| Decoded {
+            address: A,
+            icao: true,
+            report: Report { altitude: Some(altitude), ground_speed: Some(300.0), ..Report::default() },
+            place: Some(Place { latitude, longitude: 1.0 }),
+            multilateration: false,
+        };
+        // A new aircraft. The first place waits for a second one that agrees with it.
+        let first = scene.tracker.receive_decoded(&decoded(52.0, 30_000), scene.tick()).unwrap();
+        assert_eq!((first.place, scene.aircraft(A).altitude.last()), (None, Some(30_000)));
+        scene.now += 5.0;
+        let second = scene.tracker.receive_decoded(&decoded(52.01, 30_000), scene.tick()).unwrap();
+        let place = Place { latitude: 52.01, longitude: 1.0 };
+        assert!(second.place.unwrap().distance(place) < 10.0, "{second:?}");
+        let aircraft = scene.aircraft(A);
+        assert_eq!((aircraft.messages, aircraft.source(scene.tick()), aircraft.signal()), (2, Source::Other, 0.0));
+        assert_eq!(scene.tracker.counts.places[Source::Other as usize], 1);
+        // It cannot be somewhere else all at once.
+        scene.now += 5.0;
+        assert_eq!(scene.tracker.receive_decoded(&decoded(53.9, 30_000), scene.tick()).unwrap().place, None);
+        assert_eq!(scene.tracker.counts.too_fast, 1);
+        // What comes from the aircraft itself is better.
+        scene.fly(A, 52.02, 1.0, 31_000);
+        scene.tracker.receive_decoded(&decoded(52.03, 20_000), scene.tick());
+        let aircraft = scene.aircraft(A);
+        assert_eq!((aircraft.place_source, aircraft.altitude.last()), (Source::Adsb, Some(31_000)));
+        // It proves no address, so that noise still cannot become an aircraft.
+        let mut scene = Scene::new();
+        scene.tracker.receive_decoded(&decoded(52.0, 30_000), scene.tick());
+        assert_eq!(scene.tracker.addresses().standing(A, scene.tick()), Standing::Unknown);
+        // Results of multilateration are only for aircraft that were heard here.
+        let result = Decoded { address: B, multilateration: true, ..decoded(52.0, 30_000) };
+        assert_eq!(scene.tracker.receive_decoded(&result, scene.tick()), None);
+        scene.hear(&frames::all_call(B), Evidence::Clean);
+        assert_eq!(scene.tracker.receive_decoded(&result, scene.tick()), None);
+        scene.now += 5.0;
+        assert!(scene.tracker.receive_decoded(&result, scene.tick()).unwrap().place.is_some());
+        assert_eq!(scene.aircraft(B).place_source, Source::Multilateration);
     }
 
     #[test]

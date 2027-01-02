@@ -8,10 +8,11 @@
 
 use crate::aircraft::Message;
 use crate::dsp::Frame;
-use crate::output::{self, heartbeat, BeastReader, Reducer};
+use crate::output::{self, heartbeat, AvrReader, BaseStationReader, BeastReader, Decoded, Received, Reducer};
 use crate::stats::Traffic;
+use crate::web::{Request, RequestReader};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -27,20 +28,53 @@ pub enum Protocol {
     AvrOut,
     /// Glint sends decoded values as text.
     BaseStationOut,
+    /// Glint sends one line of JSON for every place of an aircraft.
+    JsonOut,
+    /// Glint sends lists of all aircraft for Virtual Radar Server.
+    VirtualRadarOut,
     /// Another program sends messages or results of multilateration in the Beast format.
     BeastIn,
+    /// Another program sends messages as text.
+    AvrIn,
+    /// Another program sends decoded values as text.
+    BaseStationIn,
+    /// Another program asks, and Glint answers.
+    Http,
+}
+
+/// Programs of each kind have places of their own, so that none can keep the others out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Reader,
+    Sender,
+    Asker,
 }
 
 impl Protocol {
     /// The protocols that messages go out in, in the order of [`Network::outgoing`].
-    const OUT: [Self; 4] = [Self::BeastOut, Self::BeastReducedOut, Self::AvrOut, Self::BaseStationOut];
+    const OUT: [Self; 6] = [Self::BeastOut, Self::BeastReducedOut, Self::AvrOut, Self::BaseStationOut, Self::JsonOut, Self::VirtualRadarOut];
+
+    /// Whether other programs send messages that way.
+    pub fn is_input(self) -> bool {
+        self.kind() == Kind::Sender
+    }
+
+    fn kind(self) -> Kind {
+        match self {
+            Self::BeastIn | Self::AvrIn | Self::BaseStationIn => Kind::Sender,
+            Self::Http => Kind::Asker,
+            _ => Kind::Reader,
+        }
+    }
 
     fn heartbeat(self) -> &'static [u8] {
         match self {
             Self::BeastOut | Self::BeastReducedOut => heartbeat::BEAST,
             Self::AvrOut => heartbeat::AVR,
             Self::BaseStationOut => heartbeat::BASE_STATION,
-            Self::BeastIn => &[],
+            Self::JsonOut => heartbeat::JSON,
+            // It sends something all the time anyway.
+            Self::VirtualRadarOut | Self::BeastIn | Self::AvrIn | Self::BaseStationIn | Self::Http => &[],
         }
     }
 }
@@ -81,13 +115,27 @@ struct Connector {
     failing: bool,
 }
 
+/// Understands what a client sends.
+enum Reader {
+    Beast(BeastReader),
+    Avr(AvrReader),
+    BaseStation(BaseStationReader),
+    Http(RequestReader),
+    /// Some programs send settings for the receiver. There is nothing to set.
+    Nothing,
+}
+
 struct Client {
+    /// No two clients ever have the same one.
+    number: u64,
     stream: TcpStream,
     peer: String,
     protocol: Protocol,
     /// What the other side has not taken yet.
     waiting: Vec<u8>,
-    reader: BeastReader,
+    reader: Reader,
+    /// What is waiting is an answer, and nothing follows after it. Whether the other side still has to learn that.
+    last: Option<bool>,
     last_sent: Instant,
     /// When something came from the other side.
     last_heard: Instant,
@@ -107,6 +155,12 @@ pub struct Incoming {
 }
 
 impl Incoming {
+    fn new(received: &Received) -> Self {
+        let mut bytes = [0; 14];
+        bytes[..received.frame.len()].copy_from_slice(received.frame);
+        Self { bytes, length: received.frame.len(), signal: received.signal, multilateration: received.source.is_some() }
+    }
+
     /// The 7 or 14 bytes of the frame.
     pub fn frame(&self) -> &[u8] {
         &self.bytes[..self.length]
@@ -119,20 +173,28 @@ pub struct Network {
     connectors: Vec<Connector>,
     clients: Vec<Client>,
     /// What has to go out next, for each of [`Protocol::OUT`].
-    outgoing: [Vec<u8>; 4],
+    outgoing: [Vec<u8>; 6],
     reducer: Reducer,
     /// When somebody was last told that there is no room.
     refused: Option<Instant>,
     buffer: Box<[u8]>,
+    /// So many clients there have been.
+    numbered: u64,
+    /// Whether to pass on results of multilateration, as Beast and as BaseStation.
+    forward: [bool; 2],
     /// Messages that have come in. Whoever deals with them takes them out.
     pub inbox: Vec<Incoming>,
+    /// Decoded values that have come in.
+    pub decoded: Vec<Decoded>,
+    /// What was asked, and by whom. [`Network::answer`] needs that number.
+    pub requests: Vec<(u64, Request)>,
     /// What came in and went out since somebody has replaced this.
     pub traffic: Traffic,
 }
 
 impl Default for Network {
     fn default() -> Self {
-        Self::new(0.5)
+        Self::new(0.5, [false; 2])
     }
 }
 
@@ -142,12 +204,16 @@ impl Network {
     const MOST_READERS: usize = 64;
     /// So many programs may send messages.
     const MOST_SENDERS: usize = 32;
+    /// So many programs may ask at the same time.
+    const MOST_ASKERS: usize = 16;
+    /// After so long without any progress, whoever asks is forgotten.
+    const HURRY: Duration = Duration::from_secs(10);
     /// If there is no room, a program that has not sent anything for so long gives its place to a new one. Its computer may
     /// be gone without a word, and nothing else would ever tell. Otherwise silence is fine: at night, MLAT has no results.
     const DORMANT: Duration = Duration::from_secs(600);
     /// The log tells at most this often that there is no room.
     const REMINDER: Duration = Duration::from_secs(60);
-    /// At most so much is kept for a client that is slow: some 20 seconds of busy traffic.
+    /// At most so much is kept for a client that is slow: some 20 seconds of busy traffic. Something new always fits.
     const MOST_WAITING: usize = 256 * 1024;
     /// After so long without a message, a sign of life.
     const SILENCE: Duration = Duration::from_secs(30);
@@ -155,8 +221,9 @@ impl Network {
     const PATIENCE: Duration = Duration::from_secs(10);
 
     /// No connections yet. `interval` is the shortest time in seconds between two messages of the same kind from
-    /// the same aircraft for [`Protocol::BeastReducedOut`].
-    pub fn new(interval: f64) -> Self {
+    /// the same aircraft for [`Protocol::BeastReducedOut`]. `forward` tells whether to pass on results of multilateration,
+    /// as Beast and as BaseStation.
+    pub fn new(interval: f64, forward: [bool; 2]) -> Self {
         Self {
             listeners: Vec::new(),
             connectors: Vec::new(),
@@ -165,7 +232,11 @@ impl Network {
             reducer: Reducer::new(interval),
             refused: None,
             buffer: vec![0; 16 * 1024].into_boxed_slice(),
+            numbered: 0,
+            forward,
             inbox: Vec::new(),
+            decoded: Vec::new(),
+            requests: Vec::new(),
             traffic: Traffic::default(),
         }
     }
@@ -208,7 +279,8 @@ impl Network {
         self.clients.len()
     }
 
-    fn wanted(&self, protocol: Protocol) -> bool {
+    /// Whether somebody wants to get this.
+    pub fn wanted(&self, protocol: Protocol) -> bool {
         self.clients.iter().any(|client| client.protocol == protocol)
     }
 
@@ -234,8 +306,37 @@ impl Network {
                 }
                 Protocol::AvrOut => output::avr(out, frame),
                 Protocol::BaseStationOut => output::base_station(out, message, frame, received, SystemTime::now()),
-                Protocol::BeastIn => {}
+                // These need more than a message, see [`Network::send_text`].
+                _ => {}
             }
+        }
+    }
+
+    /// Passes on a result of multilateration, if that is wanted. Servers that collect messages from many stations have it
+    /// already, so it never goes out with [`Protocol::BeastReducedOut`].
+    pub fn send_multilateration(&mut self, frame: &[u8], message: &Message) {
+        let [beast, base_station] = self.forward;
+        if beast && self.wanted(Protocol::BeastOut) {
+            output::beast_multilateration(&mut self.outgoing[0], frame);
+        }
+        if base_station && self.wanted(Protocol::BaseStationOut) {
+            let now = SystemTime::now();
+            output::base_station(&mut self.outgoing[3], message, frame, now, now);
+        }
+    }
+
+    /// Notes down a text for everybody who wants something of this kind.
+    pub fn send_text(&mut self, protocol: Protocol, text: &str) {
+        if let Some(index) = Protocol::OUT.iter().position(|out| *out == protocol).filter(|_| self.wanted(protocol)) {
+            self.outgoing[index].extend(text.as_bytes());
+        }
+    }
+
+    /// Answers a request. After that the connection ends.
+    pub fn answer(&mut self, number: u64, answer: Vec<u8>) {
+        // Who has asked may be gone.
+        if let Some(client) = self.clients.iter_mut().find(|client| client.number == number) {
+            (client.waiting, client.last) = (answer, Some(true));
         }
     }
 
@@ -268,24 +369,28 @@ impl Network {
         for (listener, protocol) in &self.listeners {
             // Errors of a single connection are none of our business. There is nothing to do or an attempt fails.
             while let Ok((stream, peer)) = listener.accept() {
-                let sends = *protocol == Protocol::BeastIn;
-                let alike = |client: &Client| client.connector.is_none() && (client.protocol == Protocol::BeastIn) == sends;
-                let most = if sends { Self::MOST_SENDERS } else { Self::MOST_READERS };
+                let kind = protocol.kind();
+                let alike = |client: &Client| client.connector.is_none() && client.protocol.kind() == kind;
+                let (most, what) = match kind {
+                    Kind::Reader => (Self::MOST_READERS, "take messages"),
+                    Kind::Sender => (Self::MOST_SENDERS, "send messages"),
+                    Kind::Asker => (Self::MOST_ASKERS, "ask something"),
+                };
                 if self.clients.iter().filter(|client| alike(client)).count() >= most {
-                    let dormant = |client: &Client| sends && alike(client) && now.duration_since(client.last_heard) >= Self::DORMANT;
+                    let dormant = |client: &Client| kind == Kind::Sender && alike(client) && now.duration_since(client.last_heard) >= Self::DORMANT;
                     let quietest = self.clients.iter().enumerate().filter(|(_, client)| dormant(client)).min_by_key(|(_, client)| client.last_heard);
                     if let Some(index) = quietest.map(|(index, _)| index) {
                         self.clients.swap_remove(index);
                     } else {
                         if self.refused.is_none_or(|last| now.duration_since(last) >= Self::REMINDER) {
-                            let what = if sends { "send" } else { "take" };
-                            eprintln!("no room for {peer}: {most} programs {what} messages already");
+                            eprintln!("no room for {peer}: {most} programs {what} already");
                             self.refused = Some(now);
                         }
                         continue;
                     }
                 }
-                if let Ok(client) = Client::new(stream, peer.to_string(), *protocol, now) {
+                self.numbered += 1;
+                if let Ok(client) = Client::new(self.numbered, stream, peer.to_string(), *protocol, now) {
                     self.clients.push(client);
                 }
             }
@@ -317,7 +422,8 @@ impl Network {
             };
             (connector.attempt, connector.next) = (None, now + Self::RETRY);
             let Target { host, port, protocol, identity } = &connector.target;
-            match result.and_then(|stream| Client::new(stream, format!("{host}:{port}"), *protocol, now)) {
+            self.numbered += 1;
+            match result.and_then(|stream| Client::new(self.numbered, stream, format!("{host}:{port}"), *protocol, now)) {
                 Ok(mut client) => {
                     eprintln!("connected to {host}:{port}");
                     if let Some(identity) = identity {
@@ -339,22 +445,25 @@ impl Network {
     /// Reads what a client has sent. Returns whether it is still there.
     fn read(&mut self, index: usize, now: Instant) -> bool {
         let client = &mut self.clients[index];
+        if client.protocol == Protocol::Http && now.duration_since(client.last_sent) >= Self::HURRY {
+            return false;
+        }
         // Others must have their turn, too.
         for _ in 0..8 {
             match client.stream.read(&mut self.buffer) {
                 Ok(0) => return false,
-                Ok(count) if client.protocol == Protocol::BeastIn => {
+                Ok(count) => {
                     self.traffic.bytes_in += count as u64;
                     client.last_heard = now;
-                    let inbox = &mut self.inbox;
-                    client.reader.read(&self.buffer[..count], |received| {
-                        let mut bytes = [0; 14];
-                        bytes[..received.frame.len()].copy_from_slice(received.frame);
-                        inbox.push(Incoming { bytes, length: received.frame.len(), signal: received.signal, multilateration: received.source.is_some() });
-                    });
+                    let bytes = &self.buffer[..count];
+                    match &mut client.reader {
+                        Reader::Beast(reader) => reader.read(bytes, |received| self.inbox.push(Incoming::new(&received))),
+                        Reader::Avr(reader) => reader.read(bytes, |received| self.inbox.push(Incoming::new(&received))),
+                        Reader::BaseStation(reader) => reader.read(bytes, |decoded| self.decoded.push(decoded)),
+                        Reader::Http(reader) => self.requests.extend(reader.read(bytes).map(|request| (client.number, request))),
+                        Reader::Nothing => {}
+                    }
                 }
-                // Some programs send settings for the receiver. There is nothing to set.
-                Ok(count) => self.traffic.bytes_in += count as u64,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return true,
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 Err(_) => return false,
@@ -384,8 +493,10 @@ impl Network {
                     }
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    let left = client.waiting.len();
                     client.waiting.extend_from_slice(&new[sent..]);
-                    if client.waiting.len() > Self::MOST_WAITING {
+                    // An answer is only one, however long it is.
+                    if left > Self::MOST_WAITING && client.last.is_none() {
                         eprintln!("{} does not read what it asked for. Disconnected", client.peer);
                         return false;
                     }
@@ -399,16 +510,28 @@ impl Network {
         if client.waiting.capacity() > 4096 {
             client.waiting = Vec::new();
         }
+        if client.last == Some(true) {
+            // The other side takes what is on its way, and then ends the connection.
+            client.last = Some(false);
+            return client.stream.shutdown(Shutdown::Write).is_ok();
+        }
         true
     }
 }
 
 impl Client {
-    fn new(stream: TcpStream, peer: String, protocol: Protocol, now: Instant) -> io::Result<Self> {
+    fn new(number: u64, stream: TcpStream, peer: String, protocol: Protocol, now: Instant) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
         // Everything that belongs together is written at once anyway.
         stream.set_nodelay(true)?;
-        Ok(Self { stream, peer, protocol, waiting: Vec::new(), reader: BeastReader::default(), last_sent: now, last_heard: now, connector: None })
+        let reader = match protocol {
+            Protocol::BeastIn => Reader::Beast(BeastReader::default()),
+            Protocol::AvrIn => Reader::Avr(AvrReader::default()),
+            Protocol::BaseStationIn => Reader::BaseStation(BaseStationReader::default()),
+            Protocol::Http => Reader::Http(RequestReader::default()),
+            _ => Reader::Nothing,
+        };
+        Ok(Self { number, stream, peer, protocol, waiting: Vec::new(), reader, last: None, last_sent: now, last_heard: now, connector: None })
     }
 }
 
@@ -459,8 +582,9 @@ mod tests {
     #[test]
     fn everybody_gets_messages_in_his_format() {
         let mut network = Network::default();
-        let mut clients: Vec<(TcpStream, Protocol)> = Protocol::OUT
-            .into_iter()
+        let mut clients: Vec<(TcpStream, Protocol)> = Protocol::OUT[..4]
+            .iter()
+            .copied()
             .flat_map(|protocol| {
                 let port = network.listen(LOCAL, 0, protocol).unwrap();
                 [0, 1].map(|_| (TcpStream::connect(("127.0.0.1", port)).unwrap(), protocol))
@@ -509,6 +633,72 @@ mod tests {
         let received: Vec<_> = network.inbox.iter().map(|message| (message.frame().len(), message.multilateration)).collect();
         assert_eq!(received, [(14, true), (7, false)]);
         assert_eq!(network.traffic, Traffic { bytes_in: data.len() as u64, ..Traffic::default() });
+    }
+
+    #[test]
+    fn text_comes_in() {
+        let mut network = Network::default();
+        let (avr, base_station) = (network.listen(LOCAL, 0, Protocol::AvrIn).unwrap(), network.listen(LOCAL, 0, Protocol::BaseStationIn).unwrap());
+        let mut feeders = [avr, base_station].map(|port| TcpStream::connect(("127.0.0.1", port)).unwrap());
+        let mut data = Vec::new();
+        output::avr(&mut data, &frames::all_call(0x40_621D));
+        feeders[0].write_all(&data).unwrap();
+        feeders[1].write_all(b"MSG,3,1,1,40621D,1,,,,,,38000,,,52.25,-1.5,,,,,,0\r\n").unwrap();
+        until(&mut network, |network| network.inbox.len() + network.decoded.len() == 2);
+        assert_eq!((network.inbox[0].frame(), network.inbox[0].signal), (&frames::all_call(0x40_621D)[..], 0.0));
+        assert_eq!((network.decoded[0].address, network.decoded[0].report.altitude), (0x40_621D, Some(38_000)));
+    }
+
+    #[test]
+    fn results_of_multilateration_are_passed_on_only_if_asked_for() {
+        let frame = frames::squitter(18, 2, 0x40_621D, frames::airborne(crate::cpr::Place { latitude: 52.0, longitude: 0.0 }, 38_000, false));
+        for forward in [[false, false], [true, false], [true, true]] {
+            let mut network = Network::new(0.5, forward);
+            let mut clients = [Protocol::BeastOut, Protocol::BaseStationOut, Protocol::BeastReducedOut, Protocol::AvrOut].map(|protocol| {
+                let port = network.listen(LOCAL, 0, protocol).unwrap();
+                TcpStream::connect(("127.0.0.1", port)).unwrap()
+            });
+            until(&mut network, |network| network.clients() == 4);
+            network.send_multilateration(&frame, &message(&frame));
+            network.serve(Instant::now());
+            let arrived = clients.each_mut().map(|stream| {
+                stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+                let mut data = [0; 200];
+                stream.read(&mut data).map_or(Vec::new(), |count| data[..count].to_vec())
+            });
+            let mut beast = vec![0x1A, b'3', 0xFF, 0x00, b'M', b'L', b'A', b'T', 1];
+            beast.extend(&frame);
+            assert_eq!((arrived[0] == beast, arrived[1].starts_with(b"MSG,3,1,1,40621D,")), (forward[0], forward[1]), "{arrived:?}");
+            assert!(arrived[2].is_empty() && arrived[3].is_empty());
+        }
+    }
+
+    #[test]
+    fn questions_are_answered() {
+        let mut network = Network::default();
+        let port = network.listen(LOCAL, 0, Protocol::Http).unwrap();
+        let mut clients = [(); 2].map(|()| TcpStream::connect(("127.0.0.1", port)).unwrap());
+        clients[1].write_all(b"GET /status.json HTTP/1.1\r\n").unwrap();
+        until(&mut network, |network| network.clients() == 2);
+        clients[1].write_all(b"\r\n").unwrap();
+        until(&mut network, |network| network.requests.len() == 1);
+        let (number, request) = network.requests.remove(0);
+        assert_eq!(request, Request::Get { target: "/status.json".to_owned(), only_description: false });
+        // Much more than the system takes at once, and more than a slow client may leave waiting.
+        let answer = vec![b'x'; 20 * Network::MOST_WAITING];
+        network.answer(number, answer.clone());
+        network.answer(99, Vec::new());
+        let [lazy, mut asker] = clients;
+        let reading = thread::spawn(move || {
+            let mut all = Vec::new();
+            asker.read_to_end(&mut all).map(|_| all)
+        });
+        until(&mut network, |network| network.clients() == 1);
+        assert!(reading.join().unwrap().unwrap() == answer);
+        // Who says nothing is forgotten after a while.
+        network.serve(Instant::now() + Network::HURRY);
+        assert_eq!(network.clients(), 0);
+        drop(lazy);
     }
 
     #[test]

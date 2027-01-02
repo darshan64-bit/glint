@@ -85,7 +85,7 @@ seconds. `glint --version` tells which version you have. [What is new](docs/CHAN
 | Flightradar24, AirNav RadarBox, Plane Finder, ADSBexchange | take messages from port 30005 | at a station |
 | feed.map.flights | Glint connects to it | at a station |
 
-Not tested yet: Virtual Radar Server and others. If you try one, please tell us how it went.
+Not tested yet: Virtual Radar Server itself, and others. What Glint sends to it was only compared with the description. If you try one, please tell us how it went.
 
 | Port | Contents |
 |---|---|
@@ -100,11 +100,30 @@ These are options in `NET_OPTIONS`, in the file `/etc/default/glint`:
   device there can put aircraft on your map.
 * **Fewer messages, for a slow connection:** `--net-beast-reduce-out-port 30006` opens one more port in the Beast
   format. It sends similar messages of an aircraft at most twice a second.
+* **More ways in and out:** each of these opens one more port.
+
+  | Option | Contents |
+  |---|---|
+  | `--net-json-port 30047` | one line of JSON for every new place of an aircraft |
+  | `--net-vrs-port 33005` | lists of all aircraft for Virtual Radar Server |
+  | `--net-http-port 30080` | answers over HTTP, for example `http://localhost:30080/aircraft.json?within=50` |
+  | `--net-ri-port 30001` | takes messages as text (AVR) |
+  | `--net-sbs-in-port 30008` | takes decoded values as text (BaseStation, SBS) |
+
+  The last three are open only to programs on the same computer. An address in front, as in
+  `--net-http-port 0.0.0.0:30080`, opens them to your network. The page `/` lists everything that can be asked for.
+* **Results of MLAT for other programs:** `--forward-mlat` sends them out again on port 30005, marked as results.
 * **A port at one address only:** put the address in front, as in `--net-bo-port 127.0.0.1:30005`.
 
-The folder for maps contains `aircraft.json` (new every second), `receiver.json`, `stats.json` and `status.json`,
-with the same names of fields as in readsb. The programs above work without its other files (`.binCraft`, `.pb`,
-`outline.json`), so Glint does not write them.
+The folder for maps contains `aircraft.json` (new every second), `receiver.json`, `stats.json`, `status.json` and
+`outline.json`, with the same names of fields as in readsb. The programs above work without its other files
+(`.binCraft`, `.pb`), so Glint does not write them.
+
+**The outline of your range:** `outline.json` has the farthest place in each direction where your antenna has heard an
+aircraft in the last 24 hours. tar1090 draws it on the map. It begins anew when Glint starts.
+
+**Prometheus:** `--write-prom /run/readsb/glint.prom` writes a file with numbers every ten seconds, for the
+`node_exporter`. Or let Prometheus ask for `/metrics` at the port for HTTP.
 
 **Why is the folder called `/run/readsb`?** For compatibility: this is where tar1090 and other maps look for their
 files. So they work with Glint at once, and you can change to Glint and back without touching them. Only the name is
@@ -164,6 +183,17 @@ Every additional message was compared with what is known of its aircraft. None o
 This is one antenna and one kind of stick. Your result will be different. [All measurements](docs/MEASUREMENTS.md)
 tells the details, the checks behind the numbers, and what they do not show.
 
+## In the terminal
+
+`--interactive` shows a table of the aircraft, the nearest one first. If Glint runs as a service already, a second one can
+listen to it, without a stick:
+
+```
+glint --device-type none --net-connector localhost,30005,beast_in --lat 51.5 --lon -0.12 --interactive
+```
+
+`Ctrl` and `C` end it.
+
 ## Without a radio
 
 Glint reads recordings with 2.4 million samples per second, as `rtl_sdr -s 2400000` writes them:
@@ -199,10 +229,9 @@ target/release/examples/traffic seconds=600 | target/release/glint --iq-file - -
 * Mode A and C, and UAT on 978 MHz
 * receivers that decode by themselves, like the Mode-S Beast, on USB
 * SDRplay, BladeRF and other radios without a program in between
-* input as text (AVR, SBS), and output for Virtual Radar Server or as a stream of JSON
-* traces of past flights, heatmaps and the outline of your range
+* traces of past flights, and heatmaps
 * names, types and owners of aircraft in its files
-* numbers for Prometheus, and a table of aircraft in the terminal
+* input in the formats ASTERIX, JAERO and Plane Finder
 
 If you need one of them, readsb is the better choice today.
 

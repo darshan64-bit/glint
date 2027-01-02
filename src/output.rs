@@ -8,8 +8,9 @@
 //! * BaseStation, also called SBS: decoded values as text, separated by commas.
 
 use crate::aircraft::Message;
+use crate::cpr::Place;
 use crate::crc;
-use crate::modes::Source;
+use crate::modes::{Callsign, Report, Source};
 use std::collections::HashMap;
 use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -43,6 +44,11 @@ pub fn beast_identity(out: &mut Vec<u8>, identity: &str) {
     out.extend(identity.as_bytes());
 }
 
+/// Adds a result of multilateration, marked as such.
+pub fn beast_multilateration(out: &mut Vec<u8>, frame: &[u8]) {
+    beast(out, MULTILATERATION, 0.0, frame);
+}
+
 /// Adds a message in the AVR format.
 pub fn avr(out: &mut Vec<u8>, frame: &[u8]) {
     out.push(b'*');
@@ -61,6 +67,8 @@ pub mod heartbeat {
     pub const AVR: &[u8] = b"*0000;\n";
     /// For BaseStation.
     pub const BASE_STATION: &[u8] = b"\r\n";
+    /// For JSON, between two objects.
+    pub const JSON: &[u8] = b"\n";
 }
 
 /// Date and time of day in UTC, as BaseStation writes them.
@@ -236,11 +244,132 @@ impl BeastReader {
     }
 }
 
+/// Finds the messages in a stream of text: `*`, the message in hexadecimal and `;`, or `@`, the time with 12 digits, the
+/// message and `;`.
+#[derive(Debug, Default)]
+pub struct AvrReader {
+    digits: Vec<u8>,
+    /// Digits of the time in front of the message. `None` while waiting for the next one.
+    time: Option<usize>,
+}
+
+impl AvrReader {
+    /// Takes in some bytes, cut anywhere, and hands over every message that is complete.
+    pub fn read(&mut self, bytes: &[u8], mut take: impl FnMut(Received)) {
+        for &byte in bytes {
+            match (byte, self.time) {
+                (b'*' | b'@', _) => {
+                    self.time = Some(if byte == b'@' { 12 } else { 0 });
+                    self.digits.clear();
+                }
+                (b';', Some(time)) => {
+                    self.time = None;
+                    let number = |digits: &[u8]| digits.iter().fold(0, |number, digit| number << 4 | u64::from(*digit));
+                    // Anything else is a reply to an old radar or a sign of life.
+                    if let Some(digits @ (14 | 28)) = self.digits.len().checked_sub(time) {
+                        let (timestamp, mut frame) = (number(&self.digits[..time]), [0; 14]);
+                        for (byte, two) in frame.iter_mut().zip(self.digits[time..].chunks(2)) {
+                            *byte = number(two) as u8;
+                        }
+                        let source = (timestamp == MULTILATERATION).then_some(Source::Multilateration);
+                        take(Received { frame: &frame[..digits / 2], timestamp, signal: 0.0, source });
+                    }
+                }
+                (_, Some(time)) => match char::from(byte).to_digit(16) {
+                    Some(digit) if self.digits.len() < time + 28 => self.digits.push(digit as u8),
+                    _ => self.time = None,
+                },
+                (_, None) => {}
+            }
+        }
+    }
+}
+
+/// What another program says about an aircraft in decoded values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Decoded {
+    /// Whom it is about.
+    pub address: u32,
+    /// Whether this is an address of ICAO.
+    pub icao: bool,
+    /// What it says, without a position.
+    pub report: Report,
+    /// Where the aircraft is.
+    pub place: Option<Place>,
+    /// Whether the program says that this is a result of multilateration.
+    pub multilateration: bool,
+}
+
+/// Finds the messages in a stream in the BaseStation format. However broken it is, only one line is kept.
+#[derive(Debug, Default)]
+pub struct BaseStationReader {
+    line: Vec<u8>,
+    /// Whether the line was too long, so that the rest of it does not count either.
+    broken: bool,
+}
+
+impl BaseStationReader {
+    const LONGEST: usize = 400;
+
+    /// Takes in some bytes, cut anywhere, and hands over every message that is complete.
+    pub fn read(&mut self, bytes: &[u8], mut take: impl FnMut(Decoded)) {
+        for &byte in bytes {
+            if byte == b'\n' {
+                if let Some(decoded) = std::str::from_utf8(&self.line).ok().filter(|_| !self.broken).and_then(Self::decode) {
+                    take(decoded);
+                }
+                self.line.clear();
+                self.broken = false;
+            } else if self.line.len() < Self::LONGEST {
+                self.line.push(byte);
+            } else {
+                self.broken = true;
+            }
+        }
+    }
+
+    /// One line. Every value that makes no sense is left out.
+    fn decode(line: &str) -> Option<Decoded> {
+        let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+        // Some programs leave out the last ones.
+        let field = |index: usize| fields.get(index).copied().unwrap_or("");
+        let multilateration = match field(0) {
+            "MSG" => false,
+            "MLAT" => true,
+            _ => return None,
+        };
+        let (icao, digits) = field(4).strip_prefix('~').map_or((true, field(4)), |digits| (false, digits));
+        let address = u32::from_str_radix(digits, 16).ok().filter(|address| digits.len() == 6 && *address > 0 && !digits.starts_with('+'))?;
+        let number = |index: usize, least: f64, most: f64| field(index).parse::<f64>().ok().filter(|number| (least..=most).contains(number));
+        let whole = |index, least, most| number(index, least, most).map(|number| number.round() as i32);
+        let flag = |index| match field(index) {
+            "-1" | "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        };
+        let squawk = Some(field(17)).filter(|code| (1..=4).contains(&code.len()) && code.bytes().all(|digit| (b'0'..=b'7').contains(&digit)));
+        let report = Report {
+            callsign: Callsign::from_text(field(10)),
+            altitude: whole(11, -2000.0, 130_000.0),
+            ground_speed: number(12, 0.0, 4000.0).map(|knots| knots as f32),
+            track: number(13, 0.0, 360.0).map(|degrees| degrees as f32 % 360.0),
+            pressure_rate: whole(16, -40_000.0, 40_000.0),
+            squawk: squawk.and_then(|code| u16::from_str_radix(code, 16).ok()),
+            alert: flag(18),
+            ident: flag(20),
+            ground: flag(21),
+            ..Report::default()
+        };
+        let place = number(14, -90.0, 90.0).zip(number(15, -180.0, 180.0)).map(|(latitude, longitude)| Place { latitude, longitude });
+        // This is what some programs write if they do not know it.
+        let place = place.filter(|place| (place.latitude, place.longitude) != (0.0, 0.0));
+        Some(Decoded { address, icao, report, place, multilateration })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cpr::Place;
-    use crate::modes::Report;
     use crate::synth::{frames, Random};
     use std::time::Duration;
 
@@ -382,5 +511,63 @@ mod tests {
         assert_eq!(passed, [20, 20, 5]);
         reducer.tidy(100 * SECOND);
         assert!(reducer.passed.is_empty());
+    }
+
+    #[test]
+    fn avr_there_and_back() {
+        let sent = [frames::all_call(0x40_621D), frames::squitter(17, 5, 0x40_621D, frames::callsign("GLT42")), frames::squitter(18, 2, 0x40_621D, 0)];
+        let mut stream = b"noise;*12;".to_vec();
+        avr(&mut stream, &sent[0]);
+        stream.extend(heartbeat::AVR);
+        // With the time, in small letters. Then one digit too many, one that is none, and one that begins anew.
+        let hex: String = sent[1].iter().map(|byte| format!("{byte:02x}")).collect();
+        stream.extend(format!("@00000000ff01{hex};\r\n*{hex}0;*{hex}x;*8D40*").into_bytes());
+        stream.extend(format!("{hex};").into_bytes());
+        stream.extend(b"@FF004D4C4154".iter().chain(sent[2].iter().map(|byte| format!("{byte:02X}")).collect::<String>().as_bytes()).chain(b";"));
+        for size in [1, 2, 7, 1000] {
+            let (mut reader, mut received) = (AvrReader::default(), Vec::new());
+            for piece in stream.chunks(size) {
+                reader.read(piece, |message| received.push((message.frame.to_vec(), message.timestamp, message.source)));
+            }
+            assert_eq!(received, [(sent[0].clone(), 0, None), (sent[1].clone(), 0xFF01, None), (sent[1].clone(), 0, None), (sent[2].clone(), MULTILATERATION, Some(Source::Multilateration))]);
+            assert!(reader.digits.capacity() <= 64);
+        }
+    }
+
+    #[test]
+    fn base_station_there_and_back() {
+        let time = UNIX_EPOCH + Duration::from_secs(1_798_224_203);
+        let mut stream = Vec::new();
+        let place = Place { latitude: 52.25, longitude: -1.5 };
+        let position = frames::squitter(17, 5, 0x40_621D, frames::airborne(place, 38_000, false));
+        base_station(&mut stream, &Message { place: Some(place), ..message(&position) }, &position, time, time);
+        for content in [frames::callsign("GLT42"), frames::velocity(300, 400, -640)] {
+            let frame = frames::squitter(17, 5, 0x40_621D, content);
+            base_station(&mut stream, &message(&frame), &frame, time, time);
+        }
+        let reply = frames::squawk_reply(0x40_621D, 0x0672);
+        base_station(&mut stream, &message(&reply), &reply, time, time);
+        // From other programs: fewer fields, other addresses, and values that cannot be.
+        stream.extend(b"\r\nMLAT,3,1,1,~ABCDEF,1,,,,,,5000.4,,,51.5,0.1\nSTA,,5,179,400AE7,10103,,,,,RM\nMSG,3,,,40621,,,,,,X\n");
+        stream.extend(b"MSG,3,1,1,3c4dd2,1,,,,,ab cd,9999999,NaN,361,0,0,inf,888,1,0,0,-1\n");
+        stream.extend([b'x'; 5000]);
+        stream.extend(b"\nMSG,8,1,1,3C4DD2,1,,,,,,,,,,,,,,,,0\n");
+        for size in [1, 7, 10_000] {
+            let (mut reader, mut all) = (BaseStationReader::default(), Vec::new());
+            for piece in stream.chunks(size) {
+                reader.read(piece, |decoded| all.push(decoded));
+            }
+            assert_eq!(all.len(), 7, "{all:?}");
+            assert!(all[..4].iter().all(|decoded| (decoded.address, decoded.icao, decoded.multilateration) == (0x40_621D, true, false)));
+            assert_eq!((all[0].place, all[0].report.altitude, all[0].report.ground), (Some(place), Some(38_000), Some(false)));
+            assert_eq!(all[1].report.callsign.unwrap().as_str(), "GLT42   ");
+            assert_eq!((all[2].report.ground_speed, all[2].report.track, all[2].report.pressure_rate), (Some(500.0), Some(37.0), Some(-640)));
+            assert_eq!((all[3].report.squawk, all[3].place), (Some(0x0672), None));
+            assert_eq!((all[4].address, all[4].icao, all[4].multilateration, all[4].report.altitude), (0xAB_CDEF, false, true, Some(5000)));
+            let nothing = Report { alert: Some(true), ident: Some(false), ground: Some(true), ..Report::default() };
+            assert_eq!((all[5].address, all[5].report, all[5].place), (0x3C_4DD2, nothing, None));
+            assert_eq!(all[6].report.ground, Some(false));
+            assert!(reader.line.capacity() <= 1024);
+        }
     }
 }

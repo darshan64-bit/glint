@@ -95,6 +95,14 @@ impl Callsign {
         (text != [b' '; 8]).then_some(Self(text))
     }
 
+    /// From text. `None` if there is none, or if it has impossible characters.
+    pub fn from_text(text: &str) -> Option<Self> {
+        let (text, mut all) = (text.trim(), [b' '; 8]);
+        all.get_mut(..text.len())?.copy_from_slice(text.as_bytes());
+        let possible = |letter: &u8| letter.is_ascii_uppercase() || letter.is_ascii_digit() || *letter == b' ';
+        (!text.is_empty() && all.iter().all(possible)).then_some(Self(all))
+    }
+
     /// All eight characters.
     pub fn as_str(&self) -> &str {
         std::str::from_utf8(&self.0).unwrap_or_default()
@@ -117,6 +125,8 @@ pub enum Source {
     RadarTrack,
     /// The position was calculated from the times at which several receivers heard the aircraft.
     Multilateration,
+    /// Another program has sent decoded values, and nobody knows where it has them from.
+    Other,
     /// Only replies to radars and other aircraft, which contain no position.
     Replies,
 }

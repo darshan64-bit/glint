@@ -67,12 +67,17 @@ ss -Hltn
 check "port 30004 is closed for others" [ "$(listens 30004)" = "127.0.0.1:30004 [::1]:30004" ]
 check "port 30104 is closed for others" [ "$(listens 30104)" = "127.0.0.1:30104 [::1]:30104" ]
 check "port 30005 is open" [ "$(listens 30005)" = "*:30005" ]
-sudo sed -i 's/^NET_OPTIONS=.*/NET_OPTIONS="--net --net-bi-port 0.0.0.0:30004,30104 --net-beast-reduce-out-port 127.0.0.1:30006"/' /etc/default/glint
+sudo sed -i 's/^NET_OPTIONS=.*/NET_OPTIONS="--net --net-bi-port 0.0.0.0:30004,30104 --net-beast-reduce-out-port 127.0.0.1:30006 --net-http-port 30080 --write-prom \/run\/readsb\/glint.prom"/' /etc/default/glint
 sudo systemctl restart glint
 check "all aircraft are in the files with other ports" within 40 all_aircraft
 check "port 30004 is open when asked for" [ "$(listens 30004)" = "0.0.0.0:30004" ]
 check "port 30104 is still closed for others" [ "$(listens 30104)" = "127.0.0.1:30104 [::1]:30104" ]
 check "port 30006 sends" [ "$(timeout 5 cat < /dev/tcp/127.0.0.1/30006 | head -c 200 | wc -c)" = 200 ]
+check "port 30080 is closed for others" [ "$(listens 30080)" = "127.0.0.1:30080 [::1]:30080" ]
+answers() { curl -fs "http://localhost:30080/$1" | grep -q "$2"; }
+check "it answers over HTTP" answers "aircraft.json?callsign=GLINT3" '"flight":"GLINT3'
+check "the range has an outline" within 20 grep -q '^\[5[0-9]\.' /run/readsb/outline.json
+check "the numbers for Prometheus are there" within 20 grep -q '^glint_aircraft_with_position 1[01]$' /run/readsb/glint.prom
 driver=$(pgrep -f /usr/local/bin/rtl_tcp)
 sudo sed -i 's/--gain auto/--gain 40/' /etc/default/glint
 sudo systemctl stop glint

@@ -193,6 +193,72 @@ fn a_recording_leaves_files() {
     assert!(output.status.success() && output.stdout.is_empty());
     wait_for(&folder.join("aircraft.json"), &["\"messages\":8", "\"flight\":\"GLT42   \"", "\"lat\":51.7", "\"r_dst\":"]);
     wait_for(&folder.join("stats.json"), &["\"samples_processed\":2400000", "\"global_ok\":1"]);
+    // One aircraft in the north-west, so one point.
+    let outline = wait_for(&folder.join("outline.json"), &["{\"actualRange\":{\"last24h\":{\"points\":[", "[51.7500,-0.4500,12000]"]);
+    assert_eq!(outline.matches(",12000]").count(), 1, "{outline}");
+}
+
+/// Asks for a page, and returns the answer with its description.
+fn ask(port: u16, target: &str) -> String {
+    let mut stream = connect(port);
+    write!(stream, "GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").expect("Glint reads");
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).expect("text");
+    answer
+}
+
+/// No radio at all: text comes in from other programs, and goes out again in all the newer ways.
+#[test]
+fn text_in_and_everything_out() {
+    let [avr, base_station, json, list, http, beast] = free_ports();
+    let folder = folder("text");
+    std::fs::create_dir_all(&folder).expect("a folder");
+    let metrics = folder.join("glint.prom");
+    let mut arguments: Vec<String> = ["--device-type", "none", "--lat", "51.5", "--lon", "-0.12", "--net-vrs-interval", "0.5", "--write-prom"].map(str::to_owned).into();
+    arguments.push(metrics.display().to_string());
+    for (name, port) in [("--net-ri-port", avr), ("--net-sbs-in-port", base_station), ("--net-json-port", json), ("--net-vrs-port", list), ("--net-http-port", http), ("--net-bo-port", beast)] {
+        arguments.extend([name.to_owned(), port.to_string()]);
+    }
+    let _program = Program(Command::new(env!("CARGO_BIN_EXE_glint")).args(&arguments).stdout(Stdio::null()).spawn().expect("the program starts"));
+    let (mut avr, mut base_station, json, list, mut beast) = (connect(avr), connect(base_station), connect(json), connect(list), connect(beast));
+    // Until all of them are really connected, nothing gets lost that matters: the messages come again and again.
+    thread::spawn(move || {
+        for count in 0..200u32 {
+            let mut text = Vec::new();
+            output::avr(&mut text, &frames::squitter(17, 5, AIRLINER, frames::airborne(PLACE, 12_000, count % 2 == 1)));
+            output::avr(&mut text, &frames::squitter(17, 5, AIRLINER, frames::callsign("GLT42")));
+            let decoded = format!("MSG,3,1,1,{OLD_AIRCRAFT:06X},1,,,,,,8000,,,51.2,0.3,,,,,,0\r\n");
+            if avr.write_all(&text).is_err() || base_station.write_all(decoded.as_bytes()).is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let find = |stream: TcpStream, wanted: &[&str]| {
+        let found = BufReader::new(stream).lines().map(|line| line.expect("text")).take(500).find(|line| wanted.iter().all(|wanted| line.contains(wanted)));
+        assert!(found.is_some(), "{wanted:?}");
+    };
+    let (json_again, airliner, old) = (json.try_clone().expect("a copy"), "\"hex\":\"40621d\",\"type\":\"adsb_icao\",\"flight\":\"GLT42", "\"hex\":\"3c4dd2\",\"type\":\"other\"");
+    find(json, &["{\"now\":", airliner, "\"lat\":51.7", "\"r_dst\":"]);
+    find(json_again, &["{\"now\":", old, "\"lat\":51.2"]);
+    find(list, &["{\"acList\":[", "\"Icao\":\"40621D\"", "\"Icao\":\"3C4DD2\"", "\"Lat\":51.2"]);
+    // Messages go on as messages. Decoded values are none.
+    let mut heard = Vec::new();
+    BeastReader::default().read(&read(&mut beast, 500), |message| heard.push(message.frame.to_vec()));
+    assert!(heard.len() > 10 && heard.iter().all(|frame| frame[..4] == [0x8D, 0x40, 0x62, 0x1D]), "{heard:?}");
+
+    let all = ask(http, "/aircraft.json");
+    assert!(all.starts_with("HTTP/1.1 200 OK\r\n") && all.contains(airliner) && all.contains(old) && all.ends_with("]}\n"), "{all}");
+    let one = ask(http, "/aircraft.json?callsign=GLT");
+    assert!(one.contains(airliner) && !one.contains(old), "{one}");
+    assert!(ask(http, "/aircraft.json?within=everywhere").starts_with("HTTP/1.1 400 "));
+    assert!(ask(http, "/etc/passwd").starts_with("HTTP/1.1 404 "));
+    assert!(ask(http, "/metrics").contains("\nglint_aircraft{type=\"other\"} 1\n"));
+    assert!(ask(http, "/").contains("/outline.json"));
+    for page in ["/receiver.json", "/stats.json", "/status.json", "/outline.json"] {
+        assert!(ask(http, page).contains("\r\nContent-Type: application/json\r\n"), "{page}");
+    }
+    wait_for(&metrics, &["glint_aircraft_with_position 2\n", "glint_network_messages_total{believed=\"yes\"}"]);
 }
 
 /// Writes a script that takes the place of a program, and runs in the folder.

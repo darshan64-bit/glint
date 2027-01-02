@@ -137,7 +137,7 @@ impl Span {
         put!(out, "messages_valid", "{messages}");
         put!(out, "position_count_total", "{}", tracked.places.iter().sum::<u64>());
         out.push_str("\"position_count_by_type\":{");
-        for source in [Source::Adsb, Source::AdsbOther, Source::Rebroadcast, Source::Radar, Source::RadarTrack, Source::Multilateration] {
+        for source in [Source::Adsb, Source::AdsbOther, Source::Rebroadcast, Source::Radar, Source::RadarTrack, Source::Multilateration, Source::Other] {
             let _ = write!(out, "\"{}\":{},", kind(source, true), tracked.places[source as usize]);
         }
         close(out, '}');
@@ -276,6 +276,66 @@ impl Statistics {
         out
     }
 
+    /// Numbers for Prometheus, in its text format. `gain` and `off` as in [`Statistics::json`].
+    pub fn metrics(&self, tracker: &Tracker, tick: u64, gain: Option<f32>, off: Option<f64>) -> String {
+        let (total, last, mut out) = (self.total(), self.last(1), String::with_capacity(5000));
+        // Name, kind, explanation, and one or more values, each with its labels.
+        let mut family = |name: &str, kind: &str, help: &str, values: &[(&str, f64)]| {
+            // Writing to a string cannot fail.
+            let _ = write!(out, "# HELP glint_{name} {help}\n# TYPE glint_{name} {kind}\n");
+            for (labels, value) in values {
+                let _ = if labels.is_empty() { writeln!(out, "glint_{name} {value}") } else { writeln!(out, "glint_{name}{{{labels}}} {value}") };
+            }
+        };
+        let count = |number: u64| number as f64;
+        // One digit after the point, as in the files.
+        let rounded = |number: f32| (f64::from(number) * 10.0).round() / 10.0;
+        let (demodulated, tracked, traffic) = (&total.demodulated, &total.tracked, &total.traffic);
+        let received = |span: &Span| span.demodulated.clean + span.demodulated.address_only + span.demodulated.repaired.iter().sum::<u64>();
+        family("info", "gauge", "The version of Glint.", &[(concat!("version=\"", env!("CARGO_PKG_VERSION"), "\""), 1.0)]);
+        family("start_time_seconds", "gauge", "When Glint was started, in seconds since 1970.", &[("", self.started())]);
+        let (kinds, placed) = kinds(tracker, tick);
+        let names = KINDS.map(|kind| format!("type=\"{kind}\""));
+        family("aircraft", "gauge", "Aircraft heard within the last minute.", &std::array::from_fn::<_, { KINDS.len() }, _>(|index| (names[index].as_str(), kinds[index] as f64)));
+        family("aircraft_with_position", "gauge", "Those of them whose place is known.", &[("", placed as f64)]);
+        family("messages_total", "counter", "Messages that were believed, from the antenna and from other receivers.", &[("", count(tracked.messages))]);
+        let [one, two, three] = demodulated.repaired;
+        family(
+            "received_total",
+            "counter",
+            "Messages from the antenna that were believed, by the number of repaired bits.",
+            &[("repaired=\"0\"", count(demodulated.clean + demodulated.address_only)), ("repaired=\"1\"", count(one)), ("repaired=\"2\"", count(two)), ("repaired=\"3\"", count(three))],
+        );
+        family("refused_total", "counter", "Messages from the antenna that were not believed.", &[("", count(demodulated.refused))]);
+        family("network_messages_total", "counter", "Messages from other programs.", &[("believed=\"yes\"", count(traffic.accepted)), ("believed=\"no\"", count(traffic.refused))]);
+        family("network_bytes_total", "counter", "What came in and went out over the network.", &[("direction=\"in\"", count(traffic.bytes_in)), ("direction=\"out\"", count(traffic.bytes_out))]);
+        const SOURCES: [Source; 7] = [Source::Adsb, Source::AdsbOther, Source::Rebroadcast, Source::Radar, Source::RadarTrack, Source::Multilateration, Source::Other];
+        let names = SOURCES.map(|source| format!("type=\"{}\"", kind(source, true)));
+        family("positions_total", "counter", "Places that were believed.", &std::array::from_fn::<_, { SOURCES.len() }, _>(|index| (names[index].as_str(), count(tracked.places[SOURCES[index] as usize]))));
+        family("positions_refused_total", "counter", "Places that were not believed.", &[("reason=\"too_far\"", count(tracked.too_far)), ("reason=\"too_fast\"", count(tracked.too_fast))]);
+        if last.tracked.farthest > 0.0 {
+            family("distance_max_meters", "gauge", "The farthest aircraft of the last full minute.", &[("", last.tracked.farthest.round())]);
+        }
+        if received(&last) > 0 {
+            family("signal_dbfs", "gauge", "Mean strength of the messages in the last full minute.", &[("", rounded(decibels((last.signals / received(&last) as f64) as f32)))]);
+        }
+        if let Some(noise) = last.mean_noise() {
+            family("noise_dbfs", "gauge", "Mean strength of the noise in the last full minute.", &[("", rounded(decibels(noise)))]);
+        }
+        family("strong_signals_total", "counter", "Messages that nearly fill the converter.", &[("", count(total.overdriven))]);
+        if let Some(gain) = gain {
+            family("gain_db", "gauge", "Amplification of the radio.", &[("", rounded(gain))]);
+        }
+        if let Some(off) = off {
+            family("clock_error_ppm", "gauge", "How far the clock of the radio is off, in millionths.", &[("", (off * 10.0).round() / 10.0)]);
+        }
+        family("samples_total", "counter", "Samples from the radio.", &[("", count(demodulated.samples))]);
+        family("samples_missing_total", "counter", "Samples that were lost on the way, or came too fast for this computer.", &[("reason=\"lost\"", count(total.lost)), ("reason=\"dropped\"", count(total.dropped))]);
+        let computing = [("part=\"decoding\"", total.computing.decoding / 1000.0), ("part=\"radio\"", total.computing.reading / 1000.0)];
+        family("computing_seconds_total", "counter", "Computing time.", &computing);
+        out
+    }
+
     /// The contents of `status.json`.
     pub fn status(&self, tracker: &Tracker, tick: u64, now: f64) -> String {
         let mut out = String::from("{");
@@ -288,8 +348,8 @@ impl Statistics {
     }
 }
 
-/// How many aircraft there are at the moment.
-fn count(out: &mut String, tracker: &Tracker, tick: u64) {
+/// How many aircraft there are at the moment, for each of [`KINDS`], and how many of them have a place.
+fn kinds(tracker: &Tracker, tick: u64) -> ([usize; KINDS.len()], usize) {
     let mut kinds = [0; KINDS.len()];
     let mut placed = 0;
     for aircraft in tracker.aircraft(tick) {
@@ -297,6 +357,11 @@ fn count(out: &mut String, tracker: &Tracker, tick: u64) {
         kinds[KINDS.iter().position(|kind| *kind == name).unwrap_or(0)] += 1;
         placed += usize::from(aircraft.fix().is_some_and(|fix| tick.saturating_sub(fix.tick) <= 60 * u64::from(crate::dsp::CLOCK_RATE)));
     }
+    (kinds, placed)
+}
+
+fn count(out: &mut String, tracker: &Tracker, tick: u64) {
+    let (kinds, placed) = kinds(tracker, tick);
     put!(out, "aircraft_with_pos", "{placed}");
     put!(out, "aircraft_without_pos", "{}", kinds.iter().sum::<usize>() - placed);
     out.push_str("\"aircraft_count_by_type\":{");
@@ -355,6 +420,45 @@ mod tests {
         // The greatest distance is the greatest one, not the sum.
         assert_eq!(json.get("last5min").unwrap().number("max_distance"), start + 1200.0);
         assert_eq!((statistics.messages(), statistics.minutes.len()), (21_007, 15));
+    }
+
+    #[test]
+    fn numbers_for_prometheus() {
+        let mut statistics = Statistics::new(1_798_224_000.0);
+        minute(&mut statistics, 100, 1_798_224_060.0);
+        minute(&mut statistics, 200, 1_798_224_120.0);
+        let text = statistics.metrics(&Tracker::default(), 0, Some(43.4), None);
+        for expected in [
+            "glint_start_time_seconds 1798224000",
+            "glint_messages_total 300",
+            "glint_received_total{repaired=\"0\"} 294",
+            "glint_received_total{repaired=\"3\"} 2",
+            "glint_aircraft{type=\"mode_s\"} 0",
+            "glint_positions_total{type=\"adsb_icao\"} 20",
+            "glint_gain_db 43.4",
+            "glint_noise_dbfs -30",
+            "glint_samples_total 288000000",
+            "glint_computing_seconds_total{part=\"decoding\"} 6",
+        ] {
+            assert!(text.lines().any(|line| line == expected), "{expected} is missing in\n{text}");
+        }
+        assert!(text.ends_with('\n') && !text.contains("clock_error"));
+        // Every value belongs to the name that was explained last, and no name is explained twice.
+        let (mut names, mut current) = (Vec::new(), "");
+        for line in text.lines() {
+            if let Some(help) = line.strip_prefix("# HELP ") {
+                current = help.split(' ').next().unwrap();
+                assert!(!names.contains(&current), "{current}");
+                names.push(current);
+            } else if let Some(kind) = line.strip_prefix("# TYPE ") {
+                let (name, kind) = kind.split_once(' ').unwrap();
+                assert_eq!((name, kind == "counter"), (current, name.ends_with("_total")), "{line}");
+            } else {
+                let (name, value) = line.rsplit_once(' ').unwrap();
+                assert_eq!(name.split('{').next().unwrap(), current);
+                assert!(value.parse::<f64>().unwrap().is_finite());
+            }
+        }
     }
 
     #[test]

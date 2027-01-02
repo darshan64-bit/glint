@@ -10,6 +10,7 @@ use crate::aircraft::{Aircraft, Tracker, Value};
 use crate::cpr::{Place, NAUTICAL_MILE};
 use crate::dsp::CLOCK_RATE;
 use crate::modes::{self, mode, Position, Source};
+use crate::output::level;
 use crate::position::Fix;
 use std::fmt::Write;
 use std::io;
@@ -52,12 +53,13 @@ pub(crate) fn kind(source: Source, icao: bool) -> &'static str {
         (Source::Radar, false) => "tisb_other",
         (Source::RadarTrack, _) => "tisb_trackfile",
         (Source::Multilateration, _) => "mlat",
+        (Source::Other, _) => "other",
         (Source::Replies, _) => "mode_s",
     }
 }
 
 /// All values of [`kind`], as they are counted.
-pub(crate) const KINDS: [&str; 10] = ["adsb_icao", "adsb_icao_nt", "adsr_icao", "tisb_icao", "mlat", "mode_s", "adsb_other", "adsr_other", "tisb_other", "tisb_trackfile"];
+pub(crate) const KINDS: [&str; 11] = ["adsb_icao", "adsb_icao_nt", "adsr_icao", "tisb_icao", "mlat", "other", "mode_s", "adsb_other", "adsr_other", "tisb_other", "tisb_trackfile"];
 
 fn seconds(from: u64, to: u64) -> f64 {
     to.saturating_sub(from) as f64 / f64::from(CLOCK_RATE)
@@ -78,10 +80,13 @@ fn integrity(aircraft: &Aircraft, position: &Position) -> (u8, u32) {
     modes::integrity(position, aircraft.version.last().unwrap_or(0), set(&aircraft.supplement_a), set(&aircraft.supplement_c))
 }
 
-/// One aircraft as an object of `aircraft.json`.
-fn aircraft(out: &mut String, aircraft: &Aircraft, station: Option<Place>, now: u64) {
+/// One aircraft as an object of `aircraft.json`, or with a time of its own.
+fn aircraft(out: &mut String, aircraft: &Aircraft, station: Option<Place>, now: u64, epoch: Option<f64>) {
     let a = aircraft;
     out.push('{');
+    if let Some(epoch) = epoch {
+        put!(out, "now", "{epoch:.3}");
+    }
     put!(out, "hex", "\"{}{:06x}\"", if a.icao { "" } else { "~" }, a.address);
     put!(out, "type", "\"{}\"", kind(a.source(now), a.icao));
     // The flight does not change its name, however long ago it has told it.
@@ -212,15 +217,78 @@ fn aircraft(out: &mut String, aircraft: &Aircraft, station: Option<Place>, now: 
 /// Fills `out` with the contents of `aircraft.json`. `now` is the tick that belongs to the time `epoch`, in seconds
 /// since 1970. `messages` have been received since the start.
 pub fn all_aircraft(out: &mut String, tracker: &Tracker, now: u64, epoch: f64, messages: u64) {
+    some_aircraft(out, tracker, now, epoch, messages, |_| true);
+}
+
+/// The same with only those aircraft that are `wanted`.
+pub fn some_aircraft(out: &mut String, tracker: &Tracker, now: u64, epoch: f64, messages: u64, wanted: impl Fn(&Aircraft) -> bool) {
     out.clear();
     let _ = write!(out, "{{\"now\":{epoch:.3},\n\"messages\":{messages},\n\"aircraft\":[");
-    for each in tracker.aircraft(now) {
+    for each in tracker.aircraft(now).filter(|aircraft| wanted(aircraft)) {
         out.push('\n');
-        aircraft(out, each, tracker.station().place, now);
+        aircraft(out, each, tracker.station().place, now, None);
         out.push(',');
     }
     close(out, '\n');
     out.push_str("]}\n");
+}
+
+/// One aircraft in a line of its own, for programs that want to hear about every place at once.
+pub fn line(out: &mut String, each: &Aircraft, tracker: &Tracker, now: u64, epoch: f64) {
+    out.clear();
+    aircraft(out, each, tracker.station().place, now, Some(epoch));
+    out.push('\n');
+}
+
+/// All aircraft as Virtual Radar Server describes its list of aircraft.
+pub fn virtual_radar(out: &mut String, tracker: &Tracker, now: u64, epoch: f64) {
+    out.clear();
+    out.push_str("{\"acList\":[");
+    for a in tracker.aircraft(now) {
+        out.push('{');
+        macro_rules! values {
+            ($($name:literal $value:expr, $format:literal;)*) => { $(if let Some(value) = $value { put!(out, $name, $format, value); })* };
+        }
+        put!(out, "Id", "{}", a.address);
+        put!(out, "Icao", "\"{:06X}\"", a.address);
+        put!(out, "CMsgs", "{}", a.messages);
+        put!(out, "HasSig", "true");
+        put!(out, "Sig", "{}", level(a.signal()));
+        values! {
+            "Call" a.callsign.last().map(|callsign| callsign.as_str().trim().to_owned()), "\"{}\"";
+            "Alt" a.altitude.get(now), "{}";
+            "TAlt" a.selected_altitude.get(now), "{}";
+            "TTrk" a.selected_heading.get(now), "{:.1}";
+            "Sqk" a.squawk.last(), "\"{:04X}\"";
+            "Help" a.squawk.last().map(|squawk| matches!(squawk, 0x7500 | 0x7600 | 0x7700)), "{}";
+            "Gnd" a.ground.get(now), "{}";
+        }
+        if let Some(speed) = a.ground_speed.get(now) {
+            put!(out, "Spd", "{speed:.1}");
+            put!(out, "SpdTyp", "0");
+        }
+        if let Some(track) = a.track.get(now).or(a.way.get(now)) {
+            put!(out, "Trak", "{track:.1}");
+            put!(out, "TrkH", "false");
+        }
+        if let Some((rate, kind)) = a.pressure_rate.get(now).map(|rate| (rate, 0)).or(a.height_rate.get(now).map(|rate| (rate, 1))) {
+            put!(out, "Vsi", "{rate}");
+            put!(out, "VsiT", "{kind}");
+        }
+        if let Some(fix) = a.fix().filter(|fix| seconds(fix.tick, now) <= 60.0) {
+            put!(out, "Lat", "{:.6}", fix.place.latitude);
+            put!(out, "Long", "{:.6}", fix.place.longitude);
+            put!(out, "PosTime", "{:.0}", (epoch - seconds(fix.tick, now)) * 1000.0);
+            put!(out, "Mlat", "{}", a.place_source == Source::Multilateration);
+            put!(out, "IsTisb", "{}", matches!(a.place_source, Source::Radar | Source::RadarTrack));
+        }
+        // Mode S only, or ADS-B of some version.
+        put!(out, "Trt", "{}", if a.source(now) == Source::Adsb { a.version.last().map_or(2, |version| 3 + version.min(2)) } else { 1 });
+        close(out, '}');
+        out.push(',');
+    }
+    close(out, ']');
+    out.push_str("}\n");
 }
 
 /// The contents of `receiver.json`. `interval` is the time between two versions of `aircraft.json` in seconds.
@@ -446,6 +514,34 @@ mod tests {
         let aircraft = &json(&tracker, 65 * SECOND)[0];
         assert_eq!((aircraft.text("flight"), aircraft.text("type"), aircraft.get("alt_baro"), aircraft.get("lat"), aircraft.get("gs")), ("GLT42   ", "mode_s", None, None, None));
         assert_eq!(aircraft.get("lastPosition").unwrap().number("seen_pos"), 63.5);
+    }
+
+    #[test]
+    fn one_line_and_a_list_for_virtual_radar() {
+        let mut tracker = Tracker::new(Station { place: Some(LONDON), ..Station::default() });
+        let place = Place { latitude: 52.25, longitude: -1.5 };
+        for content in [frames::airborne(place, 38_000, false), frames::airborne(place, 38_000, true), frames::callsign("GLT42"), frames::velocity(300, 400, -640)] {
+            tracker.receive(&Frame::invented(&frames::squitter(17, 5, 0x40_621D, content), SECOND, Evidence::Clean)).unwrap();
+        }
+        tracker.receive(&Frame::invented(&frames::squawk_reply(0x40_621D, 0x0672), SECOND, Evidence::AddressOnly)).unwrap();
+        for _ in 0..2 {
+            tracker.receive(&Frame::invented(&frames::all_call(0x3C_4DD2), SECOND, Evidence::Clean)).unwrap();
+        }
+        let mut out = String::from("old");
+        line(&mut out, tracker.find(0x40_621D, true).unwrap(), &tracker, 3 * SECOND, 1000.25);
+        assert!(out.ends_with("}\n") && out.lines().count() == 1);
+        let one = Json::read(&out);
+        assert_eq!((one.number("now"), one.text("hex"), one.number("seen_pos")), (1000.25, "40621d", 2.0));
+        virtual_radar(&mut out, &tracker, 3 * SECOND, 1000.25);
+        assert_eq!(out.lines().count(), 1);
+        let list = Json::read(&out).list("acList").to_vec();
+        let [airliner, other] = ["40621D", "3C4DD2"].map(|address| list.iter().find(|one| one.text("Icao") == address).unwrap());
+        for (name, expected) in [("Id", 4_219_421.0), ("Alt", 38_000.0), ("Spd", 500.0), ("Trak", 36.9), ("Vsi", -640.0), ("VsiT", 0.0), ("CMsgs", 5.0), ("PosTime", 998_250.0), ("Trt", 2.0)] {
+            assert_eq!(airliner.number(name), expected, "{name}");
+        }
+        assert_eq!((airliner.text("Call"), airliner.text("Sqk"), airliner.get("Gnd"), airliner.get("Mlat")), ("GLT42", "0672", Some(&Json::Bool(false)), Some(&Json::Bool(false))));
+        assert!((airliner.number("Lat") - 52.25).abs() < 1e-4 && (airliner.number("Long") + 1.5).abs() < 1e-4);
+        assert_eq!((other.get("Lat"), other.get("Alt"), other.number("Trt")), (None, None, 1.0));
     }
 
     #[test]

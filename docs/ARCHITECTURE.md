@@ -24,7 +24,10 @@
                                                  modes.rs       what does it say?
                                                  cpr.rs, position.rs   where is that?
                                                  json.rs, stats.rs     files for maps, once a second
+                                                 outline.rs            how far the antenna hears
                                                  output.rs, net.rs     feeders, MLAT and other programs
+                                                 web.rs                answers over HTTP
+                                                 table.rs              the table in the terminal
 ```
 
 `config.rs` reads the options, `main.rs` connects everything, `magnetic.rs` turns magnetic into true headings, and
@@ -114,20 +117,30 @@ them. Such a result can be wrong by hundreds of kilometres, and nothing in it sh
 one, at least half a second later: only if both agree, the aircraft appears on the map, and only then its speed from
 the same calculation counts. After a minute without a result it takes two again.
 
-## Outputs (`json.rs`, `output.rs`, `net.rs`)
+**Decoded values of other programs** (BaseStation) say nothing about how sure they are. They only count as long as
+nothing better is known, prove no address, and their places wait for a second one, like the results of MLAT.
+
+## Outputs (`json.rs`, `output.rs`, `net.rs`, `web.rs`)
 
 Files are written completely under another name and then renamed, so that no program ever reads half a file. Every
 client has a queue of its own. If a program does not read what it gets, Glint disconnects it, instead of filling
 the memory.
 
-Programs that take messages and programs that send some have places of their own, so that neither can keep the other
-out, and servers that Glint connects to always have one. A computer can disappear without a word. Glint notices that
+Programs that take messages, programs that send some and programs that ask over HTTP have places of their own, so that
+none can keep the others out, and servers that Glint connects to always have one. A computer can disappear without a word. Glint notices that
 where it sends something. Where it only listens, silence proves nothing: at night, MLAT has no results for hours. So
 Glint leaves such a connection alone, and only if all places are taken, the one that was silent for the longest time, at
 least ten minutes, makes room for a new one.
 
 Results of MLAT come back in the Beast format with a special mark in place of the time. Glint shows them if it
-knows no better place, and never passes them on as its own reception.
+knows no better place, and never passes them on as its own reception. With `--forward-mlat` they go out with the same
+mark, but never to servers that collect messages from many stations and have them already.
+
+An answer over HTTP is made when somebody asks, and the connection ends with it. Who takes longer than ten seconds
+without any progress is disconnected.
+
+The outline of the range has one place for each degree and each hour, so that old hours can be forgotten. Only what
+the own antenna has heard counts, and no results of MLAT. It is kept in memory, and begins anew with Glint.
 
 ## Limits
 
@@ -138,12 +151,14 @@ knows no better place, and never passes them on as its own reception.
 | Known addresses | 8,192 |
 | Programs that take messages | 64, each with 256 kB waiting |
 | Programs that send messages | 32 |
+| Programs that ask over HTTP | 16, each for 10 seconds |
+| Hours in the outline | 168, each with 6 kB |
 
 An aircraft is forgotten five minutes after its last message.
 
 ## Tests
 
-`cargo test` runs about 150 tests in a minute. Among them: published messages for the formats; every possible
+`cargo test` runs about 170 tests in a minute. Among them: published messages for the formats; every possible
 error of one, two and three bits; messages at every position between two samples, with a carrier off frequency,
 overdriven, in gusts of noise and at the edge of the noise; pure noise, in which nothing may be found; positions
 around the poles and the date line; and a whole station, with an artificial radio on one side and clients on the

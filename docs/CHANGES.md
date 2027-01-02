@@ -2,7 +2,7 @@
 
 ## 0.3.0
 
-Safer ports, and more ways to use them.
+Safer ports, many more ways in and out, and a little less computing time.
 
 **Upgrade:** run the two commands of the [installation](https://github.com/darshan64-bit/glint#install) again. Your
 settings stay as they are, and reception stops for about three seconds.
@@ -11,12 +11,37 @@ settings stay as they are, and reception stops for about three seconds.
 default: write `--net-bi-port 0.0.0.0:30004,30104` in `NET_OPTIONS` in `/etc/default/glint`, and start Glint again.
 Feeders and MLAT clients on the same computer need no change.
 
+**Ports**
+
 - The ports 30004 and 30104 only take messages from programs on the same computer. Before this, every device in your
   network could put aircraft on your map
 - Every port can have an address of its own, for example `--net-bo-port 127.0.0.1:30005`
 - Programs that take messages (64) and programs that send some (32) no longer share their places. If all are taken, the
   log says so, and a sender that has been silent for at least ten minutes makes room
 - `--net-beast-reduce-out-port` is now explained and tested: a port with fewer messages, for slow connections
+
+**New outputs**
+
+- `outline.json`: how far your antenna hears in each direction. tar1090 draws it on the map. `--range-outline-hours`
+  tells for how long it remembers
+- Numbers for Prometheus, in a file (`--write-prom`) or over HTTP
+- `--net-http-port`: the files for maps over HTTP, and only the aircraft that you ask for, for example those within 50
+  nautical miles, or with the squawk 7700
+- `--net-json-port`: one line of JSON for every new place of an aircraft
+- `--net-vrs-port`: lists of all aircraft for Virtual Radar Server
+- `--interactive`: a table of the aircraft in the terminal
+- `--stats-every`: statistics in the log, as often as you like
+
+**New inputs**
+
+- `--net-ri-port` takes messages as text (AVR), and `--net-sbs-in-port` takes decoded values (BaseStation), both only from
+  programs on the same computer if no address is given
+- `--forward-mlat` and `--forward-mlat-sbs` pass on results of MLAT to other programs
+
+**And**
+
+- The same messages take about 5 % less computing time
+- Messages from programs that do not tell a strength no longer pull down the strength of an aircraft
 - The release also has the plain program for each kind of processor, for systems that are not Debian. `SHA256SUMS` has
   the checksums of all files
 - The README tells what readsb can do and Glint cannot yet

@@ -19,7 +19,7 @@ jobs:
       - name: Start Glint
         run: |
           sudo mkdir -p /run/readsb
-          sudo sh -c 'target/release/examples/traffic seconds=1500 | target/release/glint --iq-file - --throttle --lat 51.5 --lon -0.12 --net --write-json /run/readsb --quiet > /tmp/glint.log 2>&1 &'
+          sudo sh -c 'target/release/examples/traffic seconds=1500 | target/release/glint --iq-file - --throttle --lat 51.5 --lon -0.12 --net --net-http-port 30080 --write-json /run/readsb --quiet > /tmp/glint.log 2>&1 &'
           sleep 12
           python3 .github/compatibility.py files /run/readsb
       - name: ultrafeeder takes messages from port 30005
@@ -54,6 +54,8 @@ jobs:
           sudo systemctl enable my-sky && sudo systemctl restart my-sky
           sleep 30
           python3 .github/compatibility.py mysky http://localhost:5000/ pictures/my-sky.png || { sudo journalctl -u my-sky --no-pager | tail -30; exit 1; }
+      - name: Prometheus understands the numbers
+        run: curl -fs http://localhost:30080/metrics | docker run --rm -i --entrypoint promtool prom/prometheus check metrics
       - name: Look at the numbers of graphs1090
         run: sleep 130; sudo python3 .github/compatibility.py graphs /run/collectd
       - name: Messages of Glint
