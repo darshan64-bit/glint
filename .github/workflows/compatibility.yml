@@ -51,9 +51,9 @@ jobs:
           sudo apt-get install -yq --no-install-recommends ./my-sky.deb > /dev/null
           echo '{"agreed": true, "name": "London Sky", "latitude": 51.5, "longitude": -0.12, "time_zone": "Europe/London", "port": 5000}' | sudo tee /var/lib/my-sky/settings.json
           sudo chown my-sky: /var/lib/my-sky/settings.json
-          sudo systemctl enable --now my-sky-web my-sky-collector
+          sudo systemctl enable my-sky && sudo systemctl restart my-sky
           sleep 30
-          python3 .github/compatibility.py mysky http://localhost:5000/ pictures/my-sky.png || { sudo journalctl -u my-sky-web -u my-sky-collector --no-pager | tail -30; exit 1; }
+          python3 .github/compatibility.py mysky http://localhost:5000/ pictures/my-sky.png || { sudo journalctl -u my-sky --no-pager | tail -30; exit 1; }
       - name: Look at the numbers of graphs1090
         run: sleep 130; sudo python3 .github/compatibility.py graphs /run/collectd
       - name: Messages of Glint
